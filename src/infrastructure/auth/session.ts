@@ -17,6 +17,10 @@ function secret() {
   return new TextEncoder().encode(value);
 }
 
+export function assertSessionSecretConfigured() {
+  secret();
+}
+
 export async function createSession(payload: SessionPayload) {
   return new SignJWT(payload)
     .setProtectedHeader({ alg: "HS256" })

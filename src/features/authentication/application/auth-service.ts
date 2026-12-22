@@ -1,16 +1,18 @@
 import bcrypt from "bcryptjs";
 import { prisma } from "@/infrastructure/database/client";
-import { createSession, setSessionCookie } from "@/infrastructure/auth/session";
+import { assertSessionSecretConfigured, createSession, setSessionCookie } from "@/infrastructure/auth/session";
 import { AppError } from "@/shared/errors/app-error";
 import { loginSchema, registerSchema, type LoginInput, type RegisterInput } from "@/shared/validation/auth";
 import { createDemoUser, findDemoUser } from "@/features/authentication/infrastructure/demo-user-store";
 
 function usesDemoAuth() {
-  return process.env.AUTH_MODE === "memory" || !process.env.DATABASE_URL;
+  return process.env.NODE_ENV !== "production"
+    && (process.env.AUTH_MODE === "memory" || !process.env.DATABASE_URL);
 }
 
 export async function registerUser(input: RegisterInput) {
   const data = registerSchema.parse(input);
+  assertSessionSecretConfigured();
 
   if (usesDemoAuth()) {
     const user = await createDemoUser(data.name, data.email, data.password);
@@ -34,6 +36,7 @@ export async function registerUser(input: RegisterInput) {
 
 export async function loginUser(input: LoginInput) {
   const data = loginSchema.parse(input);
+  assertSessionSecretConfigured();
 
   if (usesDemoAuth()) {
     const user = await findDemoUser(data.email, data.password);

@@ -14,6 +14,12 @@ Prisma is provider-neutral and is not tied to Prisma Postgres. Database migratio
 
 When `DATABASE_URL` is not configured, local development automatically uses an in-memory authentication store so the interface can be exercised without a database. This mode is not persistent and must not be used in production.
 
+## Production authentication
+
+Session cookies are signed with `SESSION_SECRET`. Set this variable in the Vercel **Production** environment before deploying; the value must contain at least 32 characters and should be generated from cryptographically secure randomness. Set a separate secret for **Preview** if authentication is used on preview deployments. Do not expose it with a `NEXT_PUBLIC_` prefix or commit it to the repository.
+
+The secret must remain stable across function instances and deployments. Rotating it invalidates existing sessions. Production authentication never falls back to in-memory demo users when database or session configuration is missing.
+
 ## Validation
 
 ```powers
