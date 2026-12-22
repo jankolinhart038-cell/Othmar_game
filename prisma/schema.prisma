@@ -1,0 +1,439 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model User {
+  id           String      @id @default(cuid())
+  email        String      @unique
+  passwordHash String
+  name         String
+  role         Role        @default(PLAYER)
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+  characters   Character[]
+
+  @@index([role])
+}
+
+model Character {
+  id                     String               @id @default(cuid())
+  userId                 String               @unique
+  name                   String               @unique
+  race                   Race
+  level                  Int                  @default(1)
+  xp                     Int                  @default(0)
+  strength               Int                  @default(10)
+  agility                Int                  @default(10)
+  intelligence           Int                  @default(10)
+  endurance              Int                  @default(10)
+  luck                   Int                  @default(10)
+  unspentAttributePoints Int                  @default(0)
+  goldMinor              Int                  @default(0)
+  ashSeals               Int                  @default(0)
+  createdAt              DateTime             @default(now())
+  updatedAt              DateTime             @updatedAt
+  user                   User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  events                 CharacterEvent[]
+  inventory              Inventory?
+  equipment              CharacterEquipment[]
+
+  @@index([userId])
+}
+
+model ItemTemplate {
+  id             String         @id @default(cuid())
+  slug           String         @unique
+  name           String
+  description    String
+  category       ItemCategory
+  type           String
+  behavior       ItemBehavior
+  equipmentSlot  EquipmentSlot?
+  handType       HandType?
+  stackable      Boolean        @default(false)
+  maxStackSize   Int            @default(1)
+  requiredLevel  Int            @default(1)
+  baseStats      Json
+  allowedAffixes Json
+  baseBuyPrice   Int
+  baseSellPrice  Int
+  active         Boolean        @default(true)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+  instances      ItemInstance[]
+
+  @@index([category, active])
+  @@index([equipmentSlot])
+}
+
+model ItemInstance {
+  id                 String              @id @default(cuid())
+  templateId         String
+  rarity             ItemRarity
+  itemLevel          Int
+  generatedBaseStats Json
+  generatedAffixes   Json
+  generationSeed     String
+  generationMetadata Json
+  createdAt          DateTime            @default(now())
+  template           ItemTemplate        @relation(fields: [templateId], references: [id], onDelete: Restrict)
+  inventoryEntries   InventoryEntry[]
+  equipment          CharacterEquipment?
+
+  @@index([templateId, rarity])
+  @@index([itemLevel])
+}
+
+model Inventory {
+  id          String           @id @default(cuid())
+  characterId String           @unique
+  capacity    Int
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+  character   Character        @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  entries     InventoryEntry[]
+}
+
+model InventoryEntry {
+  id             String       @id @default(cuid())
+  inventoryId    String
+  itemInstanceId String
+  quantity       Int          @default(1)
+  slotIndex      Int
+  inventory      Inventory    @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
+  item           ItemInstance @relation(fields: [itemInstanceId], references: [id], onDelete: Restrict)
+
+  @@unique([inventoryId, slotIndex])
+  @@unique([inventoryId, itemInstanceId])
+  @@index([itemInstanceId])
+}
+
+model CharacterEquipment {
+  id             String        @id @default(cuid())
+  characterId    String
+  slot           EquipmentSlot
+  itemInstanceId String        @unique
+  character      Character     @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  item           ItemInstance  @relation(fields: [itemInstanceId], references: [id], onDelete: Restrict)
+
+  @@unique([characterId, slot])
+  @@index([characterId])
+}
+
+model CombatRecord {
+  id            String    @id @default(cuid())
+  combatType    String
+  status        String
+  seed          String
+  winnerId      String?
+  loserId       String?
+  totalTurns    Int
+  snapshots     Json
+  finalStates   Json
+  combatLog     Json
+  rewardClaimed Boolean   @default(false)
+  claimedAt     DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([combatType, createdAt])
+  @@index([winnerId])
+}
+
+model EnemyTemplate {
+  id              String               @id @default(cuid())
+  name            String
+  slug            String               @unique
+  description     String
+  rank            EnemyRank
+  archetype       EnemyArchetype
+  attackType      EnemyAttackType
+  minLevel        Int
+  maxLevel        Int
+  statOverrides   Json
+  rewardOverrides Json
+  difficulty      Int                  @default(1)
+  version         Int                  @default(1)
+  isActive        Boolean              @default(true)
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  events          EnemyTemplateEvent[]
+
+  @@index([rank, isActive])
+  @@index([archetype, isActive])
+}
+
+model EnemyTemplateEvent {
+  id         String        @id @default(cuid())
+  templateId String
+  action     String
+  payload    Json?
+  createdAt  DateTime      @default(now())
+  template   EnemyTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+
+  @@index([templateId, createdAt])
+}
+
+model CharacterEvent {
+  id          String             @id @default(cuid())
+  characterId String
+  type        CharacterEventType
+  payload     Json?
+  createdAt   DateTime           @default(now())
+  character   Character          @relation(fields: [characterId], references: [id], onDelete: Cascade)
+
+  @@index([characterId, createdAt])
+}
+
+model Location {
+  id          String               @id @default(cuid())
+  slug        String               @unique
+  name        String
+  description String
+  minLevel    Int                  @default(1)
+  unlockRules Json
+  isActive    Boolean              @default(true)
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+  quests      QuestTemplate[]
+  expeditions ExpeditionTemplate[]
+
+  @@index([isActive])
+}
+
+model QuestTemplate {
+  id              String          @id @default(cuid())
+  locationId      String
+  name            String
+  slug            String          @unique
+  description     String
+  prerequisiteIds Json
+  enemyTemplateId String
+  encounterLevel  Int
+  durationSeconds Int
+  rewards         Json
+  isActive        Boolean         @default(true)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  location        Location        @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  attempts        QuestAttempt[]
+  progresses      QuestProgress[]
+
+  @@index([locationId, isActive])
+}
+
+model QuestProgress {
+  id          String        @id @default(cuid())
+  characterId String
+  questId     String
+  status      String
+  completedAt DateTime?
+  quest       QuestTemplate @relation(fields: [questId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, questId])
+  @@index([characterId, status])
+}
+
+model QuestAttempt {
+  id             String        @id @default(cuid())
+  characterId    String
+  questId        String
+  status         String
+  startedAt      DateTime
+  completedAt    DateTime?
+  enemySnapshot  Json
+  playerSnapshot Json
+  combatResult   Json?
+  quest          QuestTemplate @relation(fields: [questId], references: [id], onDelete: Cascade)
+
+  @@index([characterId, questId])
+  @@index([status])
+}
+
+model ExpeditionTemplate {
+  id                       String               @id @default(cuid())
+  locationId               String
+  name                     String
+  slug                     String               @unique
+  description              String
+  minLevel                 Int
+  maxLevel                 Int
+  encounterCount           Int
+  encounterIntervalSeconds Int
+  allowedEnemyIds          Json
+  allowedRanks             Json
+  rankWeights              Json
+  enemyLevelOffset         Int                  @default(2)
+  rewards                  Json
+  completionBonus          Json
+  isActive                 Boolean              @default(true)
+  createdAt                DateTime             @default(now())
+  updatedAt                DateTime             @updatedAt
+  location                 Location             @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  instances                ExpeditionInstance[]
+
+  @@index([locationId, isActive])
+}
+
+model ExpeditionInstance {
+  id                    String                @id @default(cuid())
+  characterId           String
+  templateId            String
+  status                String
+  startedAt             DateTime
+  nextEncounterAt       DateTime?
+  completedAt           DateTime?
+  currentEncounterIndex Int                   @default(0)
+  seed                  String
+  playerSnapshot        Json
+  enemySnapshots        Json
+  combatResults         Json
+  currentHp             Int
+  rewardSummary         Json
+  template              ExpeditionTemplate    @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  encounters            ExpeditionEncounter[]
+
+  @@index([characterId, status])
+  @@index([nextEncounterAt])
+}
+
+model ExpeditionEncounter {
+  id            String             @id @default(cuid())
+  expeditionId  String
+  index         Int
+  scheduledAt   DateTime
+  resolvedAt    DateTime?
+  status        String
+  enemySnapshot Json
+  combatResult  Json?
+  expedition    ExpeditionInstance @relation(fields: [expeditionId], references: [id], onDelete: Cascade)
+
+  @@unique([expeditionId, index])
+  @@index([scheduledAt, status])
+}
+
+model ActivityQueueEntry {
+  id           String    @id @default(cuid())
+  characterId  String
+  activityType String
+  activityId   String
+  position     Int
+  status       String
+  scheduledAt  DateTime  @default(now())
+  startedAt    DateTime?
+  completedAt  DateTime?
+
+  @@unique([characterId, position])
+  @@index([characterId, status, position])
+}
+
+model ActivityRewardStorage {
+  id          String           @id @default(cuid())
+  characterId String
+  activityId  String
+  claimed     Boolean          @default(false)
+  claimedAt   DateTime?
+  createdAt   DateTime         @default(now())
+  rewards     ActivityReward[]
+
+  @@index([characterId, claimed])
+}
+
+model ActivityReward {
+  id             String                 @id @default(cuid())
+  characterId    String
+  activityId     String
+  storageId      String?
+  rewardType     String
+  itemInstanceId String?
+  xp             Int                    @default(0)
+  gold           Int                    @default(0)
+  quantity       Int                    @default(1)
+  claimed        Boolean                @default(false)
+  createdAt      DateTime               @default(now())
+  storage        ActivityRewardStorage? @relation(fields: [storageId], references: [id], onDelete: Cascade)
+
+  @@index([characterId, claimed])
+}
+
+enum Race {
+  VALKOR
+  MORVATH
+}
+
+enum CharacterEventType {
+  CHARACTER_CREATED
+  ATTRIBUTE_POINTS_ALLOCATED
+  XP_GRANTED
+  LEVEL_UP
+}
+
+enum ItemCategory {
+  WEAPON
+  OFF_HAND
+  ARMOR
+  SPECIAL
+  CONSUMABLE
+}
+
+enum ItemBehavior {
+  EQUIPMENT
+  CONSUMABLE
+}
+
+enum EquipmentSlot {
+  HELMET
+  CHEST
+  WEAPON
+  OFF_HAND
+  PANTS
+  GLOVES
+  BOOTS
+  SPECIAL_1
+  SPECIAL_2
+  SPECIAL_3
+}
+
+enum HandType {
+  ONE_HANDED
+  TWO_HANDED
+}
+
+enum ItemRarity {
+  COMMON
+  UNCOMMON
+  RARE
+  EPIC
+  LEGENDARY
+}
+
+enum Role {
+  PLAYER
+  ADMIN
+}
+
+enum EnemyRank {
+  NORMAL
+  ELITE
+  BOSS
+}
+
+enum EnemyArchetype {
+  BEAST
+  WARRIOR
+  TANK
+  ASSASSIN
+  MAGE
+  GUARDIAN
+  BALANCED
+}
+
+enum EnemyAttackType {
+  PHYSICAL
+  MAGICAL
+}
