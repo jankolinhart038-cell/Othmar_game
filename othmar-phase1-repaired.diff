@@ -1,0 +1,2461 @@
+diff --git a/docs/STABILIZATION_PHASE_1.md b/docs/STABILIZATION_PHASE_1.md
+new file mode 100644
+index 0000000..d9823fd
+--- /dev/null
++++ b/docs/STABILIZATION_PHASE_1.md
+@@ -0,0 +1,110 @@
++# Stabilization Phase 1: Persistent Items
++
++## Production persistence
++
++PostgreSQL is authoritative in production. Production Prisma initialization reads only `DATABASE_URL` and its existing Prisma configuration. `TEST_DATABASE_URL` is never referenced by the production client.
++
++Demo persistence remains available only outside production when `AUTH_MODE=memory` or `DATABASE_URL` is absent. Production mode rejects missing database configuration and does not fall back to demo data.
++
++## Database architecture
++
++Phase 1 reuses `ItemTemplate`, `ItemInstance`, `Inventory`, `InventoryEntry`, `CharacterEquipment` and `Character`. `ShopTransaction` records purchase and sale history.
++
++Shop transactions store:
++
++- Unique `operationKey`.
++- Character and operation type.
++- Historical item-template and item-instance snapshots.
++- Currency before and after.
++- Quantity and amount.
++- Normalized `parametersSnapshot` for replay validation.
++
++Template deletion uses `ON DELETE SET NULL`, preserving transaction history. Character deletion cascades transaction rows because character-owned history is not retained after character deletion. Item-instance deletion does not remove ShopTransaction history.
++
++## Idempotency
++
++`operationId` is mandatory at API and repository boundaries. API routes accept it only in the JSON body or a matching `Idempotency-Key` header; mismatches return `OPERATION_CONFLICT`.
++
++The original operation parameters are stored in `parametersSnapshot`. Replay checks character, operation type and exact parameter identity. Replay never depends on the current ItemTemplate or ItemInstance record existing.
++
++Prisma `P2002` is handled as an operation-key replay only when the unique target or constraint identifies `operationKey`. Other unique conflicts use `DATABASE_CONFLICT`.
++
++`P2034` serialization conflicts replay only when the original operation key and parameters can be proven to have completed. Otherwise they return `CONFLICT`.
++
++## Client retries
++
++Shop and inventory components retain operation keys in component state and `sessionStorage` for uncertain network failures. A key is removed only after a confirmed successful response or a known terminal failure.
++
++A reload reuses the pending key for the same item/template operation. A successfully completed operation removes the pending key, so a later user action creates a new key.
++
++## Inventory and equipment
++
++Inventory capacity and slot indexes are protected by repository transactions and database triggers. Item instances are globally unique to one inventory entry and cannot simultaneously be equipped.
++
++Stackable consumables merge only when template, rarity, item level, base stats and generated affixes are compatible. This prevents incompatible generated properties from being combined.
++
++Equipment operations validate ownership, slot, category, level and two-handed conflicts. Unequip returns an item to inventory atomically.
++
++## Test database safety
++
++Integration tests require `TEST_DATABASE_URL`. The dedicated launcher:
++
++1. Verifies the URL is PostgreSQL.
++2. Rejects missing or malformed URLs.
++3. Requires a strict test/integration/isolated database name.
++4. Rejects equality with production `DATABASE_URL`.
++5. Starts Vitest only after validation.
++
++The production Prisma client never reads `TEST_DATABASE_URL`.
++
++Commands:
++
++- `npm test` runs unit tests.
++- `npm run test:integration` runs the mandatory PostgreSQL integration suite.
++- `npm run test:integration` exits non-zero with `BLOCKED` when no valid test URL is available.
++
++## Seed and migrations
++
++Runtime seed uses `createMany(..., skipDuplicates: true)` and never overwrites existing template balancing or custom names. Migration seed data supplies the initial records; future balancing changes belong to explicit migrations or administrative updates.
++
++Migration 20261222170000 adds historical transaction snapshots and nullable template reference behavior. Historical migrations that may already have been applied are not silently rewritten.
++
++Use `npx prisma migrate deploy` for database migrations. Do not use `db push` as migration deployment.
++
++## Known limitations
++
++- Demo persistence remains only an explicit non-production fallback.
++- Stack splitting and merging APIs are not exposed outside the existing inventory domain.
++- Browser sessionStorage is scoped to one browser origin and does not synchronize across devices.
++
++## Integration test isolation
++
++The integration suite creates unique users and dedicated test templates for each run. It stores the exact created user and character IDs and never performs a shared email-suffix or name-suffix deletion.
++
++The suite does not delete or modify the shared `iron-sword`, `iron-helm`, or `health-potion` templates. Tests that require template deletion or balancing behavior use dedicated templates created for that run.
++
++`afterAll` cleans transaction, equipment, inventory-entry, item-instance, inventory and user records owned by the suite. Cleanup is organized with `try/finally` so test-template cleanup and exact-user cleanup are attempted independently of earlier cleanup failures.
++
++The integration launcher validates `TEST_DATABASE_URL` before spawning Vitest. The test runtime receives the test URL as `DATABASE_URL` only in the child process. The production Prisma client never reads `TEST_DATABASE_URL`.
++
++The integration suite also executes a top-level safety guard before `beforeAll`:
++
++- `TEST_DATABASE_URL` must exist.
++- `DATABASE_URL` must exist and exactly equal `TEST_DATABASE_URL`.
++- `OTHMAR_PRODUCTION_DATABASE_URL`, when provided, must differ from `TEST_DATABASE_URL`.
++- PostgreSQL protocol and isolated test database naming remain mandatory.
++
++Thus direct Vitest execution fails before database queries if production and test URLs are mismatched or missing.
++
++## Final verification counts
++
++- Unit tests: 62 passed.
++- PostgreSQL integration tests: 14 passed in each of two consecutive runs.
++- Missing `TEST_DATABASE_URL`: one dedicated command run returned `BLOCKED`.
++- TypeScript typecheck: passed.
++- ESLint: passed.
++- Prisma validation: passed.
++- Migration status: 11 migrations, database up to date.
++- Migration/schema drift: none.
++- Production build: passed.
++- Test cleanup: zero test users, characters, inventory entries, equipment, transactions, instances or test templates remained.
+diff --git a/package.json b/package.json
+index 1c7931f..f0b74fa 100644
+--- a/package.json
++++ b/package.json
+@@ -8,8 +8,9 @@
+     "start": "next start",
+     "lint": "eslint",
+     "typecheck": "tsc --noEmit",
+-    "test": "vitest run",
++    "test": "vitest run --exclude \"**/*.integration.test.ts\"",
+     "test:watch": "vitest",
++    "test:integration": "node scripts/check-test-database.mjs",
+     "prisma:generate": "prisma generate",
+     "prisma:migrate": "prisma migrate dev",
+     "prisma:seed": "tsx prisma/seed.ts"
+diff --git a/prisma/migrations/20261222104500_character_system/migration.sql b/prisma/migrations/20261222104500_character_system/migration.sql
+index b97d69f..3e20fa0 100644
+--- a/prisma/migrations/20261222104500_character_system/migration.sql
++++ b/prisma/migrations/20261222104500_character_system/migration.sql
+@@ -11,7 +11,6 @@ ALTER TABLE "Character" ADD COLUMN "luck" INTEGER NOT NULL DEFAULT 10;
+ ALTER TABLE "Character" ADD COLUMN "unspentAttributePoints" INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE "Character" ADD COLUMN "ashSeals" INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE "Character" DROP COLUMN "health";
+-ALTER TABLE "Character" RENAME COLUMN "goldMinor" TO "goldMinor";
+ DROP INDEX "Character_userId_name_key";
+ CREATE UNIQUE INDEX "Character_userId_key" ON "Character"("userId");
+ CREATE UNIQUE INDEX "Character_name_key" ON "Character"("name");
+diff --git a/prisma/migrations/20261222110000_item_system/migration.sql b/prisma/migrations/20261222110000_item_system/migration.sql
+index 83a12d6..0f27f66 100644
+--- a/prisma/migrations/20261222110000_item_system/migration.sql
++++ b/prisma/migrations/20261222110000_item_system/migration.sql
+@@ -60,7 +60,7 @@ ALTER TABLE "Inventory" ADD CONSTRAINT "Inventory_characterId_fkey"
+ FOREIGN KEY ("characterId") REFERENCES "Character"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ 
+ CREATE TABLE "InventoryEntry" (
+- "id" TEXT NOT NOT NULL,
++ "id" TEXT NOT NULL,
+  "inventoryId" TEXT NOT NULL,
+  "itemInstanceId" TEXT NOT NULL,
+  "quantity" INTEGER NOT NULL DEFAULT 1,
+diff --git a/prisma/migrations/20261222130000_shop_transactions/migration.sql b/prisma/migrations/20261222130000_shop_transactions/migration.sql
+new file mode 100644
+index 0000000..eea8b81
+--- /dev/null
++++ b/prisma/migrations/20261222130000_shop_transactions/migration.sql
+@@ -0,0 +1,27 @@
++CREATE TYPE "ShopTransactionType" AS ENUM ('PURCHASE','SALE');
++
++CREATE TABLE "ShopTransaction" (
++ "id" TEXT NOT NULL,
++ "characterId" TEXT NOT NULL,
++ "type" "ShopTransactionType" NOT NULL,
++ "operationKey" TEXT NOT NULL,
++ "itemTemplateId" TEXT NOT NULL,
++ "itemInstanceId" TEXT,
++ "quantity" INTEGER NOT NULL DEFAULT 1,
++ "amount" INTEGER NOT NULL,
++ "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
++ CONSTRAINT "ShopTransaction_pkey" PRIMARY KEY ("id")
++);
++CREATE UNIQUE INDEX "ShopTransaction_operationKey_key" ON "ShopTransaction"("operationKey");
++CREATE INDEX "ShopTransaction_characterId_createdAt_idx" ON "ShopTransaction"("characterId","createdAt");
++CREATE INDEX "ShopTransaction_itemTemplateId_idx" ON "ShopTransaction"("itemTemplateId");
++ALTER TABLE "ShopTransaction" ADD CONSTRAINT "ShopTransaction_characterId_fkey"
++FOREIGN KEY ("characterId") REFERENCES "Character"("id") ON DELETE CASCADE ON UPDATE CASCADE;
++
++INSERT INTO "ItemTemplate"
++ ("id","slug","name","description","category","type","behavior","equipmentSlot","handType","stackable","maxStackSize","requiredLevel","baseStats","allowedAffixes","baseBuyPrice","baseSellPrice","active","createdAt","updatedAt")
++VALUES
++ ('iron-sword','iron-sword','Iron Sword','A plain tempered sword','WEAPON','Sword','EQUIPMENT','WEAPON','ONE_HANDED',false,1,1,'{"physicalDamage":12}','[{"stat":"strength","modifierType":"flat","weight":3,"min":1,"max":4},{"stat":"physicalDamage","modifierType":"flat","weight":2,"min":2,"max":6},{"stat":"criticalChance","modifierType":"percent_add","weight":2,"min":0.01,"max":0.04},{"stat":"agility","modifierType":"flat","weight":1,"min":1,"max":3}]',120,60,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
++ ('iron-helm','iron-helm','Iron Helm','A dented iron helm','ARMOR','Helmet','EQUIPMENT','HELMET',NULL,false,1,1,'{"armor":8}','[{"stat":"endurance","modifierType":"flat","weight":3,"min":1,"max":4},{"stat":"armor","modifierType":"flat","weight":3,"min":1,"max":5},{"stat":"damageMitigation","modifierType":"percent_add","weight":1,"min":0.01,"max":0.03},{"stat":"luck","modifierType":"flat","weight":1,"min":1,"max":3}]',90,45,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
++ ('health-potion','health-potion','Crimson Tonic','A stackable restorative tonic','CONSUMABLE','Potion','CONSUMABLE',NULL,NULL,true,10,1,'{}','[]',20,8,true,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
++ON CONFLICT ("id") DO NOTHING;
+diff --git a/prisma/migrations/20261222140000_item_integrity/migration.sql b/prisma/migrations/20261222140000_item_integrity/migration.sql
+new file mode 100644
+index 0000000..39148a3
+--- /dev/null
++++ b/prisma/migrations/20261222140000_item_integrity/migration.sql
+@@ -0,0 +1,183 @@
++ALTER TABLE "ItemTemplate"
++  ADD COLUMN "damageType" TEXT,
++  ADD COLUMN "primaryAttribute" TEXT,
++  ADD COLUMN "minDamage" INTEGER,
++  ADD COLUMN "maxDamage" INTEGER,
++  ADD COLUMN "healingEffect" INTEGER;
++
++UPDATE "ItemTemplate"
++SET "damageType" = 'PHYSICAL', "primaryAttribute" = 'strength',
++    "minDamage" = 24, "maxDamage" = 34
++WHERE "slug" = 'iron-sword';
++UPDATE "ItemTemplate"
++SET "healingEffect" = 25
++WHERE "slug" = 'health-potion';
++
++ALTER TABLE "ItemTemplate"
++  ADD CONSTRAINT "ItemTemplate_requiredLevel_check" CHECK ("requiredLevel" >= 1),
++  ADD CONSTRAINT "ItemTemplate_maxStackSize_check" CHECK ("maxStackSize" >= 1),
++  ADD CONSTRAINT "ItemTemplate_prices_check" CHECK ("baseBuyPrice" >= 0 AND "baseSellPrice" >= 0);
++
++ALTER TABLE "ItemInstance"
++  ADD COLUMN "ownerCharacterId" TEXT;
++
++UPDATE "ItemInstance" ii
++SET "ownerCharacterId" = inv."characterId"
++FROM "InventoryEntry" ie
++JOIN "Inventory" inv ON inv."id" = ie."inventoryId"
++WHERE ie."itemInstanceId" = ii."id";
++
++UPDATE "ItemInstance" ii
++SET "ownerCharacterId" = ce."characterId"
++FROM "CharacterEquipment" ce
++WHERE ce."itemInstanceId" = ii."id";
++
++ALTER TABLE "ItemInstance"
++  ADD CONSTRAINT "ItemInstance_ownerCharacterId_fkey"
++  FOREIGN KEY ("ownerCharacterId") REFERENCES "Character"("id")
++  ON DELETE SET NULL ON UPDATE CASCADE;
++CREATE INDEX "ItemInstance_ownerCharacterId_idx"
++  ON "ItemInstance"("ownerCharacterId");
++
++ALTER TABLE "InventoryEntry"
++  DROP CONSTRAINT IF EXISTS "InventoryEntry_inventoryId_itemInstanceId_key";
++DROP INDEX IF EXISTS "InventoryEntry_inventoryId_itemInstanceId_key";
++CREATE UNIQUE INDEX "InventoryEntry_itemInstanceId_key"
++  ON "InventoryEntry"("itemInstanceId");
++
++ALTER TABLE "InventoryEntry"
++  ADD CONSTRAINT "InventoryEntry_quantity_check" CHECK ("quantity" >= 1);
++
++ALTER TABLE "Inventory"
++  ADD CONSTRAINT "Inventory_capacity_check" CHECK ("capacity" >= 0);
++
++ALTER TABLE "Character"
++  ADD CONSTRAINT "Character_goldMinor_check" CHECK ("goldMinor" >= 0);
++
++ALTER TABLE "ShopTransaction"
++  ADD CONSTRAINT "ShopTransaction_amount_check" CHECK ("amount" >= 0),
++  ADD CONSTRAINT "ShopTransaction_quantity_check" CHECK ("quantity" >= 1),
++  ADD CONSTRAINT "ShopTransaction_itemTemplateId_fkey"
++  FOREIGN KEY ("itemTemplateId") REFERENCES "ItemTemplate"("id")
++  ON DELETE RESTRICT ON UPDATE CASCADE;
++
++CREATE OR REPLACE FUNCTION validate_inventory_entry()
++RETURNS TRIGGER AS $$
++DECLARE
++  inv_capacity INTEGER;
++  inv_character_id TEXT;
++  owner_character_id TEXT;
++  template_stackable BOOLEAN;
++  template_max_stack INTEGER;
++BEGIN
++  IF NEW."quantity" < 1 THEN
++    RAISE EXCEPTION 'Inventory quantity must be positive';
++  END IF;
++
++  SELECT i."capacity", i."characterId"
++  INTO inv_capacity, inv_character_id
++  FROM "Inventory" i
++  WHERE i."id" = NEW."inventoryId";
++
++  IF inv_capacity IS NULL THEN
++    RAISE EXCEPTION 'Inventory does not exist';
++  END IF;
++  IF NEW."slotIndex" < 0 OR NEW."slotIndex" >= inv_capacity THEN
++    RAISE EXCEPTION 'Inventory slot is outside capacity';
++  END IF;
++  IF (SELECT COUNT(*) FROM "InventoryEntry"
++      WHERE "inventoryId" = NEW."inventoryId"
++        AND ("id" <> NEW."id" OR TG_OP = 'INSERT')) >= inv_capacity THEN
++    RAISE EXCEPTION 'Inventory capacity exceeded';
++  END IF;
++
++  IF EXISTS (
++    SELECT 1 FROM "CharacterEquipment"
++    WHERE "itemInstanceId" = NEW."itemInstanceId"
++  ) THEN
++    RAISE EXCEPTION 'Item instance cannot be in inventory and equipment';
++  END IF;
++
++  SELECT ii."ownerCharacterId", it."stackable", it."maxStackSize"
++  INTO owner_character_id, template_stackable, template_max_stack
++  FROM "ItemInstance" ii
++  JOIN "ItemTemplate" it ON it."id" = ii."templateId"
++  WHERE ii."id" = NEW."itemInstanceId";
++
++  IF template_stackable IS NULL THEN
++    RAISE EXCEPTION 'Item instance or template does not exist';
++  END IF;
++  IF owner_character_id IS NOT NULL AND owner_character_id <> inv_character_id THEN
++    RAISE EXCEPTION 'Item owner does not match inventory owner';
++  END IF;
++  IF NOT template_stackable AND NEW."quantity" <> 1 THEN
++    RAISE EXCEPTION 'Non-stackable item quantity must be one';
++  END IF;
++  IF template_stackable AND NEW."quantity" > template_max_stack THEN
++    RAISE EXCEPTION 'Inventory stack exceeds template maximum';
++  END IF;
++  RETURN NEW;
++END;
++$$ LANGUAGE plpgsql;
++
++DROP TRIGGER IF EXISTS inventory_entry_validate ON "InventoryEntry";
++CREATE TRIGGER inventory_entry_validate
++BEFORE INSERT OR UPDATE ON "InventoryEntry"
++FOR EACH ROW EXECUTE FUNCTION validate_inventory_entry();
++
++CREATE OR REPLACE FUNCTION validate_character_equipment()
++RETURNS TRIGGER AS $$
++DECLARE
++  owner_character_id TEXT;
++  template_slot "EquipmentSlot";
++  template_behavior "ItemBehavior";
++  template_category "ItemCategory";
++  template_required_level INTEGER;
++  character_level INTEGER;
++BEGIN
++  SELECT ii."ownerCharacterId", it."equipmentSlot", it."behavior",
++         it."category", it."requiredLevel"
++  INTO owner_character_id, template_slot, template_behavior,
++       template_category, template_required_level
++  FROM "ItemInstance" ii
++  JOIN "ItemTemplate" it ON it."id" = ii."templateId"
++  WHERE ii."id" = NEW."itemInstanceId";
++
++  IF template_slot IS NULL THEN
++    RAISE EXCEPTION 'Item is not equipment';
++  END IF;
++  IF template_behavior <> 'EQUIPMENT' THEN
++    RAISE EXCEPTION 'Item behavior is not equipment';
++  END IF;
++  IF template_slot <> NEW."slot" THEN
++    RAISE EXCEPTION 'Item is incompatible with equipment slot';
++  END IF;
++  IF owner_character_id IS NOT NULL AND owner_character_id <> NEW."characterId" THEN
++    RAISE EXCEPTION 'Item owner does not match equipped character';
++  END IF;
++  IF EXISTS (
++    SELECT 1 FROM "InventoryEntry"
++    WHERE "itemInstanceId" = NEW."itemInstanceId"
++  ) THEN
++    RAISE EXCEPTION 'Item instance cannot be in inventory and equipment';
++  END IF;
++  SELECT "level" INTO character_level
++  FROM "Character"
++  WHERE "id" = NEW."characterId";
++  IF character_level IS NULL THEN
++    RAISE EXCEPTION 'Character does not exist';
++  END IF;
++  IF template_required_level > character_level THEN
++    RAISE EXCEPTION 'Character level is insufficient';
++  END IF;
++  IF template_category = 'OFF_HAND' AND NEW."slot" <> 'OFF_HAND' THEN
++    RAISE EXCEPTION 'Invalid off-hand equipment';
++  END IF;
++  RETURN NEW;
++END;
++$$ LANGUAGE plpgsql;
++
++DROP TRIGGER IF EXISTS character_equipment_validate ON "CharacterEquipment";
++CREATE TRIGGER character_equipment_validate
++BEFORE INSERT OR UPDATE ON "CharacterEquipment"
++FOR EACH ROW EXECUTE FUNCTION validate_character_equipment();
+diff --git a/prisma/migrations/20261222150000_inventory_capacity_guard/migration.sql b/prisma/migrations/20261222150000_inventory_capacity_guard/migration.sql
+new file mode 100644
+index 0000000..fdb446e
+--- /dev/null
++++ b/prisma/migrations/20261222150000_inventory_capacity_guard/migration.sql
+@@ -0,0 +1,30 @@
++CREATE OR REPLACE FUNCTION validate_inventory_capacity()
++RETURNS TRIGGER AS $$
++DECLARE
++  occupied_count INTEGER;
++  max_slot INTEGER;
++BEGIN
++  IF NEW."capacity" < 0 THEN
++    RAISE EXCEPTION 'Inventory capacity cannot be negative';
++  END IF;
++
++  SELECT COUNT(*), COALESCE(MAX("slotIndex"), -1)
++  INTO occupied_count, max_slot
++  FROM "InventoryEntry"
++  WHERE "inventoryId" = NEW."id";
++
++  IF occupied_count > NEW."capacity" THEN
++    RAISE EXCEPTION 'Inventory capacity cannot be below occupied entries';
++  END IF;
++  IF max_slot >= NEW."capacity" THEN
++    RAISE EXCEPTION 'Inventory capacity cannot exclude existing slot indexes';
++  END IF;
++
++  RETURN NEW;
++END;
++$$ LANGUAGE plpgsql;
++
++DROP TRIGGER IF EXISTS inventory_capacity_validate ON "Inventory";
++CREATE TRIGGER inventory_capacity_validate
++BEFORE UPDATE ON "Inventory"
++FOR EACH ROW EXECUTE FUNCTION validate_inventory_capacity();
+diff --git a/prisma/migrations/20261222160000_remove_character_race_default/migration.sql b/prisma/migrations/20261222160000_remove_character_race_default/migration.sql
+new file mode 100644
+index 0000000..1a79fdf
+--- /dev/null
++++ b/prisma/migrations/20261222160000_remove_character_race_default/migration.sql
+@@ -0,0 +1 @@
++ALTER TABLE "Character" ALTER COLUMN "race" DROP DEFAULT;
+diff --git a/prisma/migrations/20261222170000_shop_transaction_history/migration.sql b/prisma/migrations/20261222170000_shop_transaction_history/migration.sql
+new file mode 100644
+index 0000000..d408b4d
+--- /dev/null
++++ b/prisma/migrations/20261222170000_shop_transaction_history/migration.sql
+@@ -0,0 +1,47 @@
++ALTER TABLE "ShopTransaction"
++  ADD COLUMN "currencyBefore" INTEGER,
++  ADD COLUMN "currencyAfter" INTEGER,
++  ADD COLUMN "templateSnapshot" JSONB,
++  ADD COLUMN "itemSnapshot" JSONB,
++  ADD COLUMN "parametersSnapshot" JSONB;
++
++UPDATE "ShopTransaction" st
++SET "templateSnapshot" = jsonb_build_object(
++      'id', it."id", 'slug', it."slug", 'name', it."name",
++      'category', it."category", 'type', it."type",
++      'baseBuyPrice', it."baseBuyPrice", 'baseSellPrice', it."baseSellPrice",
++      'requiredLevel', it."requiredLevel"
++    )
++FROM "ItemTemplate" it
++WHERE it."id" = st."itemTemplateId";
++
++UPDATE "ShopTransaction"
++SET "templateSnapshot" = '{}'::jsonb
++WHERE "templateSnapshot" IS NULL;
++
++UPDATE "ShopTransaction" st
++SET "itemSnapshot" = jsonb_build_object(
++      'id', ii."id", 'templateId', ii."templateId",
++      'rarity', ii."rarity", 'itemLevel', ii."itemLevel",
++      'generatedBaseStats', ii."generatedBaseStats",
++      'generatedAffixes', ii."generatedAffixes"
++    )
++FROM "ItemInstance" ii
++WHERE ii."id" = st."itemInstanceId";
++
++UPDATE "ShopTransaction"
++SET "parametersSnapshot" = '{}'::jsonb
++WHERE "parametersSnapshot" IS NULL;
++
++ALTER TABLE "ShopTransaction"
++  ALTER COLUMN "templateSnapshot" SET NOT NULL,
++  ALTER COLUMN "parametersSnapshot" SET NOT NULL,
++  ALTER COLUMN "itemTemplateId" DROP NOT NULL;
++
++ALTER TABLE "ShopTransaction"
++  DROP CONSTRAINT IF EXISTS "ShopTransaction_itemTemplateId_fkey";
++
++ALTER TABLE "ShopTransaction"
++  ADD CONSTRAINT "ShopTransaction_itemTemplateId_fkey"
++  FOREIGN KEY ("itemTemplateId") REFERENCES "ItemTemplate"("id")
++  ON DELETE SET NULL ON UPDATE CASCADE;
+diff --git a/prisma/migrations/migration_lock.toml b/prisma/migrations/migration_lock.toml
+new file mode 100644
+index 0000000..714203f
+--- /dev/null
++++ b/prisma/migrations/migration_lock.toml
+@@ -0,0 +1,3 @@
++# Please do not edit this file manually
++# It should be added to your version control repository
++provider = "postgresql"
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index e3d7420..a6027c8 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -42,31 +42,39 @@ model Character {
+   events                 CharacterEvent[]
+   inventory              Inventory?
+   equipment              CharacterEquipment[]
++  shopTransactions       ShopTransaction[]
++  itemInstances          ItemInstance[]
+ 
+   @@index([userId])
+ }
+ 
+ model ItemTemplate {
+-  id             String         @id @default(cuid())
+-  slug           String         @unique
+-  name           String
+-  description    String
+-  category       ItemCategory
+-  type           String
+-  behavior       ItemBehavior
+-  equipmentSlot  EquipmentSlot?
+-  handType       HandType?
+-  stackable      Boolean        @default(false)
+-  maxStackSize   Int            @default(1)
+-  requiredLevel  Int            @default(1)
+-  baseStats      Json
+-  allowedAffixes Json
+-  baseBuyPrice   Int
+-  baseSellPrice  Int
+-  active         Boolean        @default(true)
+-  createdAt      DateTime       @default(now())
+-  updatedAt      DateTime       @updatedAt
+-  instances      ItemInstance[]
++  id               String            @id @default(cuid())
++  slug             String            @unique
++  name             String
++  description      String
++  category         ItemCategory
++  type             String
++  behavior         ItemBehavior
++  equipmentSlot    EquipmentSlot?
++  handType         HandType?
++  stackable        Boolean           @default(false)
++  maxStackSize     Int               @default(1)
++  requiredLevel    Int               @default(1)
++  baseStats        Json
++  allowedAffixes   Json
++  damageType       String?
++  primaryAttribute String?
++  minDamage        Int?
++  maxDamage        Int?
++  healingEffect    Int?
++  baseBuyPrice     Int
++  baseSellPrice    Int
++  active           Boolean           @default(true)
++  createdAt        DateTime          @default(now())
++  updatedAt        DateTime          @updatedAt
++  instances        ItemInstance[]
++  shopTransactions ShopTransaction[]
+ 
+   @@index([category, active])
+   @@index([equipmentSlot])
+@@ -81,13 +89,16 @@ model ItemInstance {
+   generatedAffixes   Json
+   generationSeed     String
+   generationMetadata Json
++  ownerCharacterId   String?
+   createdAt          DateTime            @default(now())
+   template           ItemTemplate        @relation(fields: [templateId], references: [id], onDelete: Restrict)
++  owner              Character?          @relation(fields: [ownerCharacterId], references: [id], onDelete: SetNull)
+   inventoryEntries   InventoryEntry[]
+   equipment          CharacterEquipment?
+ 
+   @@index([templateId, rarity])
+   @@index([itemLevel])
++  @@index([ownerCharacterId])
+ }
+ 
+ model Inventory {
+@@ -110,7 +121,7 @@ model InventoryEntry {
+   item           ItemInstance @relation(fields: [itemInstanceId], references: [id], onDelete: Restrict)
+ 
+   @@unique([inventoryId, slotIndex])
+-  @@unique([inventoryId, itemInstanceId])
++  @@unique([itemInstanceId])
+   @@index([itemInstanceId])
+ }
+ 
+@@ -126,6 +137,28 @@ model CharacterEquipment {
+   @@index([characterId])
+ }
+ 
++model ShopTransaction {
++  id                 String              @id @default(cuid())
++  characterId        String
++  type               ShopTransactionType
++  operationKey       String              @unique
++  itemTemplateId     String?
++  itemInstanceId     String?
++  quantity           Int                 @default(1)
++  amount             Int
++  currencyBefore     Int?
++  currencyAfter      Int?
++  templateSnapshot   Json
++  itemSnapshot       Json?
++  parametersSnapshot Json
++  createdAt          DateTime            @default(now())
++  character          Character           @relation(fields: [characterId], references: [id], onDelete: Cascade)
++  itemTemplate       ItemTemplate?       @relation(fields: [itemTemplateId], references: [id], onDelete: SetNull)
++
++  @@index([characterId, createdAt])
++  @@index([itemTemplateId])
++}
++
+ model CombatRecord {
+   id            String    @id @default(cuid())
+   combatType    String
+@@ -404,6 +437,11 @@ enum HandType {
+   TWO_HANDED
+ }
+ 
++enum ShopTransactionType {
++  PURCHASE
++  SALE
++}
++
+ enum ItemRarity {
+   COMMON
+   UNCOMMON
+diff --git a/prisma/seed.ts b/prisma/seed.ts
+index 0147104..39b19f3 100644
+--- a/prisma/seed.ts
++++ b/prisma/seed.ts
+@@ -1,9 +1,76 @@
+ import { PrismaClient } from "@prisma/client";
+-
+ const prisma = new PrismaClient();
+ 
++const templates = [
++  {
++    id: "iron-sword", slug: "iron-sword", name: "Iron Sword", description: "A plain tempered sword.",
++    category: "WEAPON" as const, type: "Sword", behavior: "EQUIPMENT" as const,
++    equipmentSlot: "WEAPON" as const, handType: "ONE_HANDED" as const,
++    stackable: false, maxStackSize: 1, requiredLevel: 1,
++    baseStats: { physicalDamage: 12 },
++    allowedAffixes: [
++      { stat: "strength", modifierType: "flat", weight: 3, min: 1, max: 4 },
++      { stat: "physicalDamage", modifierType: "flat", weight: 2, min: 2, max: 6 },
++      { stat: "criticalChance", modifierType: "percent_add", weight: 2, min: 0.01, max: 0.04 },
++      { stat: "agility", modifierType: "flat", weight: 1, min: 1, max: 3 },
++    ],
++    damageType: "PHYSICAL", primaryAttribute: "strength", minDamage: 24, maxDamage: 34,
++    healingEffect: null, baseBuyPrice: 120, baseSellPrice: 60, active: true,
++  },
++  {
++    id: "iron-helm", slug: "iron-helm", name: "Iron Helm", description: "A dented iron helm.",
++    category: "ARMOR" as const, type: "Helmet", behavior: "EQUIPMENT" as const,
++    equipmentSlot: "HELMET" as const, handType: null,
++    stackable: false, maxStackSize: 1, requiredLevel: 1,
++    baseStats: { armor: 8 },
++    allowedAffixes: [
++      { stat: "endurance", modifierType: "flat", weight: 3, min: 1, max: 4 },
++      { stat: "armor", modifierType: "flat", weight: 3, min: 1, max: 5 },
++      { stat: "damageMitigation", modifierType: "percent_add", weight: 1, min: 0.01, max: 0.03 },
++      { stat: "luck", modifierType: "flat", weight: 1, min: 1, max: 3 },
++    ],
++    damageType: null, primaryAttribute: null, minDamage: null, maxDamage: null,
++    healingEffect: null, baseBuyPrice: 90, baseSellPrice: 45, active: true,
++  },
++  {
++    id: "health-potion", slug: "health-potion", name: "Crimson Tonic", description: "A stackable restorative tonic.",
++    category: "CONSUMABLE" as const, type: "Potion", behavior: "CONSUMABLE" as const,
++    equipmentSlot: null, handType: null,
++    stackable: true, maxStackSize: 10, requiredLevel: 1,
++    baseStats: {}, allowedAffixes: [],
++    damageType: null, primaryAttribute: null, minDamage: null, maxDamage: null,
++    healingEffect: 25, baseBuyPrice: 20, baseSellPrice: 8, active: true,
++  },
++];
++
+ async function main() {
+-  console.log("Seed is intentionally empty. Use isolated seed data only.");
++  await prisma.itemTemplate.createMany({
++    skipDuplicates: true,
++    data: templates.map((template) => ({
++        id: template.id,
++        slug: template.slug,
++        name: template.name,
++        description: template.description,
++        category: template.category,
++        type: template.type,
++        behavior: template.behavior,
++        equipmentSlot: template.equipmentSlot,
++        handType: template.handType,
++        stackable: template.stackable,
++        maxStackSize: template.maxStackSize,
++        requiredLevel: template.requiredLevel,
++        baseStats: template.baseStats,
++        allowedAffixes: template.allowedAffixes,
++        damageType: template.damageType,
++        primaryAttribute: template.primaryAttribute,
++        minDamage: template.minDamage,
++        maxDamage: template.maxDamage,
++        healingEffect: template.healingEffect,
++        baseBuyPrice: template.baseBuyPrice,
++        baseSellPrice: template.baseSellPrice,
++        active: template.active,
++    })),
++  });
+ }
+ 
+ main()
+diff --git a/scripts/check-test-database.mjs b/scripts/check-test-database.mjs
+new file mode 100644
+index 0000000..7b8db2a
+--- /dev/null
++++ b/scripts/check-test-database.mjs
+@@ -0,0 +1,52 @@
++const urlValue = process.env.TEST_DATABASE_URL;
++
++if (!urlValue) {
++  console.error("BLOCKED: TEST_DATABASE_URL is not configured.");
++  console.error("PostgreSQL integration tests require an explicit isolated test database.");
++  process.exit(2);
++}
++
++let parsed;
++try {
++  parsed = new URL(urlValue);
++} catch {
++  console.error("BLOCKED: TEST_DATABASE_URL is not a valid PostgreSQL connection URL.");
++  process.exit(2);
++}
++
++if (parsed.protocol !== "postgresql:" && parsed.protocol !== "postgres:" ) {
++  console.error("BLOCKED: TEST_DATABASE_URL must use a PostgreSQL connection protocol.");
++  process.exit(2);
++}
++
++const databaseName = decodeURIComponent(parsed.pathname.replace(/^\//, ""));
++const strictTestName = /^[a-z0-9]+(?:[_-][a-z0-9]+)*(?:[_-](test|integration|isolated)|(?:test|integration|isolated)[_-][a-z0-9]+)$/i;
++if (!strictTestName.test(databaseName)) {
++  console.error(`BLOCKED: TEST_DATABASE_URL database name "${databaseName}" does not identify an isolated test database.`);
++  process.exit(2);
++}
++
++const productionUrl = process.env.DATABASE_URL;
++if (productionUrl && urlValue === productionUrl) {
++  console.error("BLOCKED: TEST_DATABASE_URL must differ from the production DATABASE_URL.");
++  process.exit(2);
++}
++
++console.log(`PostgreSQL integration target verified: ${databaseName}`);
++
++const { spawnSync } = await import("node:child_process");
++const { fileURLToPath } = await import("node:url");
++const vitestPath = new URL("../node_modules/vitest/vitest.mjs", import.meta.url);
++const child = spawnSync(process.execPath, [fileURLToPath(vitestPath), "run", "src/features/items/infrastructure/prisma-item-repository.integration.test.ts"], {
++  cwd: fileURLToPath(new URL("..", import.meta.url)),
++  env: {
++    ...process.env,
++    DATABASE_URL: urlValue,
++    DIRECT_URL: urlValue,
++    TEST_DATABASE_URL: urlValue,
++    OTHMAR_PRODUCTION_DATABASE_URL: process.env.DATABASE_URL || "",
++    OTHMAR_TEST_LAUNCHER: "1",
++  },
++  stdio: "inherit",
++});
++process.exit(child.status ?? 2);
+diff --git a/src/app/(game)/inventory/page.tsx b/src/app/(game)/inventory/page.tsx
+index 0da0815..b3f9528 100644
+--- a/src/app/(game)/inventory/page.tsx
++++ b/src/app/(game)/inventory/page.tsx
+@@ -1,6 +1,6 @@
+ "use client";
+ 
+-import { useEffect, useState } from "react";
++import { useEffect, useRef, useState } from "react";
+ import type { InventoryDto, ItemDto } from "@/features/items/contracts/item";
+ 
+ export default function InventoryPage() {
+@@ -8,6 +8,7 @@ export default function InventoryPage() {
+   const [selected, setSelected] = useState<ItemDto | null>(null);
+   const [error, setError] = useState("");
+   const [loading, setLoading] = useState(true);
++  const saleOperationIds = useRef(new Map<string, string>());
+ 
+   async function load() {
+     try {
+@@ -40,15 +41,37 @@ export default function InventoryPage() {
+ 
+   async function sell(item: ItemDto) {
+     setError("");
+-    const response = await fetch("/api/items/sell", {
+-      method: "POST", headers: { "Content-Type": "application/json" },
+-      body: JSON.stringify({ itemInstanceId: item.id }),
+-    });
+-    const body = await response.json();
+-    if (response.ok) {
+-      setInventory(body.inventory);
+-      setSelected(null);
+-    } else setError(body.message ?? "Sale failed.");
++    const storageKey = `othmar.pending.sale.${item.id}`;
++    let operationId = saleOperationIds.current.get(item.id);
++    if (!operationId) {
++      try { operationId = window.sessionStorage.getItem(storageKey) ?? undefined; } catch {}
++    }
++    if (!operationId) {
++      operationId = crypto.randomUUID();
++      saleOperationIds.current.set(item.id, operationId);
++      try { window.sessionStorage.setItem(storageKey, operationId); } catch {}
++    }
++    try {
++      const response = await fetch("/api/items/sell", {
++        method: "POST", headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ itemInstanceId: item.id, operationId }),
++      });
++      const body = await response.json();
++      if (response.ok) {
++        saleOperationIds.current.delete(item.id);
++        try { window.sessionStorage.removeItem(storageKey); } catch {}
++        setInventory(body.inventory);
++        setSelected(null);
++      } else {
++        if (response.status === 400 || response.status === 409 || response.status === 404) {
++          saleOperationIds.current.delete(item.id);
++          try { window.sessionStorage.removeItem(storageKey); } catch {}
++        }
++        setError(body.message ?? "Sale failed.");
++      }
++    } catch {
++      setError("Sale result is uncertain. Retrying will reuse the pending operation.");
++    }
+   }
+ 
+   return (
+diff --git a/src/app/(game)/shop/page.tsx b/src/app/(game)/shop/page.tsx
+index 41a46ae..2ee115a 100644
+--- a/src/app/(game)/shop/page.tsx
++++ b/src/app/(game)/shop/page.tsx
+@@ -1,13 +1,18 @@
+ "use client";
+ 
+-import { useEffect, useState } from "react";
++import { useEffect, useRef, useState } from "react";
++import { useRouter } from "next/navigation";
+ 
+ type ShopItem = { id: string; name: string; description: string; category: string; type: string; baseBuyPrice: number; baseSellPrice: number };
+ 
+ export default function ShopPage() {
++  const router = useRouter();
+   const [shop, setShop] = useState<ShopItem[]>([]);
+   const [error, setError] = useState("");
+   const [loading, setLoading] = useState(true);
++  const [success, setSuccess] = useState("");
++  const [pendingTemplateId, setPendingTemplateId] = useState("");
++  const operationIds = useRef(new Map<string, string>());
+ 
+   useEffect(() => {
+     const timer = window.setTimeout(async () => {
+@@ -26,19 +31,49 @@ export default function ShopPage() {
+   }, []);
+ 
+   async function buy(templateId: string) {
++    if (pendingTemplateId) return;
++    setPendingTemplateId(templateId);
+     setError("");
+-    const response = await fetch("/api/items/shop", {
+-      method: "POST", headers: { "Content-Type": "application/json" },
+-      body: JSON.stringify({ templateId }),
+-    });
+-    const body = await response.json();
+-    if (!response.ok) setError(body.message ?? "Purchase failed.");
++    setSuccess("");
++    const storageKey = `othmar.pending.purchase.${templateId}`;
++    let operationId = operationIds.current.get(templateId);
++    if (!operationId) {
++      try { operationId = window.sessionStorage.getItem(storageKey) ?? undefined; } catch {}
++    }
++    if (!operationId) {
++      operationId = crypto.randomUUID();
++      operationIds.current.set(templateId, operationId);
++      try { window.sessionStorage.setItem(storageKey, operationId); } catch {}
++    }
++    try {
++      const response = await fetch("/api/items/shop", {
++        method: "POST", headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ templateId, operationId }),
++      });
++      const body = await response.json();
++      if (response.ok) {
++        operationIds.current.delete(templateId);
++        try { window.sessionStorage.removeItem(storageKey); } catch {}
++        setSuccess("Purchase confirmed.");
++        router.refresh();
++      } else {
++        if (response.status === 400 || response.status === 409 || response.status === 402 || response.status === 404) {
++          operationIds.current.delete(templateId);
++          try { window.sessionStorage.removeItem(storageKey); } catch {}
++        }
++        setError(body.message ?? "Purchase failed.");
++      }
++    } catch {
++      setError("Purchase result is uncertain. Retrying will reuse the pending operation.");
++    }
++    setPendingTemplateId("");
+   }
+ 
+   return (
+     <>
+       <h1>NPC Shop</h1>
+       {loading && <p>Loading shop...</p>}
++      {success && <p role="status">{success}</p>}
+       <div className="shop-grid">
+         {shop.map((item) => (
+           <article className="panel shop-item" key={item.id}>
+@@ -46,7 +81,9 @@ export default function ShopPage() {
+             <h2>{item.name}</h2>
+             <p>{item.description}</p>
+             <p>Buy {item.baseBuyPrice} · Sell {item.baseSellPrice}</p>
+-            <button className="button-primary" type="button" onClick={() => buy(item.id)}>Buy</button>
++            <button className="button-primary" type="button" disabled={pendingTemplateId === item.id} onClick={() => buy(item.id)}>
++              {pendingTemplateId === item.id ? "Purchasing..." : "Buy"}
++            </button>
+           </article>
+         ))}
+       </div>
+diff --git a/src/app/api/items/equip/route.ts b/src/app/api/items/equip/route.ts
+index 010799e..e692504 100644
+--- a/src/app/api/items/equip/route.ts
++++ b/src/app/api/items/equip/route.ts
+@@ -1,14 +1,15 @@
+-import { NextResponse, connection } from "next/server";
++import { NextResponse } from "next/server";
+ import { equipItem } from "@/features/items/application/item-service";
+ import { AppError } from "@/shared/errors/app-error";
++import { ZodError } from "zod";
+ 
+ export const instant = false;
+ 
+ export async function POST(request: Request) {
+   try {
+-    await connection();
+     return NextResponse.json({ inventory: await equipItem(await request.json()) });
+   } catch (error) {
++    if (error instanceof ZodError) return NextResponse.json({ message: "Invalid equip request." }, { status: 400 });
+     if (error instanceof AppError) return NextResponse.json({ message: error.message }, { status: error.status });
+     console.error(error);
+     return NextResponse.json({ message: "Equip failed." }, { status: 500 });
+diff --git a/src/app/api/items/inventory/route.ts b/src/app/api/items/inventory/route.ts
+index 92098d1..227252d 100644
+--- a/src/app/api/items/inventory/route.ts
++++ b/src/app/api/items/inventory/route.ts
+@@ -1,5 +1,4 @@
+ import { NextResponse } from "next/server";
+-import { connection } from "next/server";
+ import { getInventory } from "@/features/items/application/item-service";
+ import { AppError } from "@/shared/errors/app-error";
+ 
+@@ -7,7 +6,6 @@ export const instant = false;
+ 
+ export async function GET() {
+   try {
+-    await connection();
+     return NextResponse.json({ inventory: await getInventory() });
+   } catch (error) {
+     if (error instanceof AppError) return NextResponse.json({ message: error.message }, { status: error.status });
+diff --git a/src/app/api/items/sell/route.ts b/src/app/api/items/sell/route.ts
+index 7e70f50..da5a7ba 100644
+--- a/src/app/api/items/sell/route.ts
++++ b/src/app/api/items/sell/route.ts
+@@ -1,14 +1,23 @@
+-import { NextResponse, connection } from "next/server";
++import { NextResponse } from "next/server";
+ import { sellItem } from "@/features/items/application/item-service";
+ import { AppError } from "@/shared/errors/app-error";
++import { ZodError } from "zod";
+ 
+ export const instant = false;
+ 
+ export async function POST(request: Request) {
+   try {
+-    await connection();
+-    return NextResponse.json({ inventory: await sellItem(await request.json()) });
++    const body = await request.json() as Record<string, unknown>;
++    const headerOperationId = request.headers.get("Idempotency-Key");
++    const bodyOperationId = typeof body.operationId === "string" ? body.operationId : undefined;
++    if (headerOperationId && bodyOperationId && headerOperationId !== bodyOperationId) {
++      return NextResponse.json({ code: "OPERATION_CONFLICT", message: "Operation key conflicts with request parameters." }, { status: 409 });
++    }
++    const operationId = headerOperationId ?? bodyOperationId;
++    if (!operationId) return NextResponse.json({ message: "Operation id is required." }, { status: 400 });
++    return NextResponse.json({ inventory: await sellItem({ ...body, operationId }) });
+   } catch (error) {
++    if (error instanceof ZodError) return NextResponse.json({ message: "Invalid sale request." }, { status: 400 });
+     if (error instanceof AppError) return NextResponse.json({ message: error.message }, { status: error.status });
+     console.error(error);
+     return NextResponse.json({ message: "Sale failed." }, { status: 500 });
+diff --git a/src/app/api/items/shop/route.ts b/src/app/api/items/shop/route.ts
+index 66548dc..dc08b68 100644
+--- a/src/app/api/items/shop/route.ts
++++ b/src/app/api/items/shop/route.ts
+@@ -1,4 +1,4 @@
+-import { NextResponse, connection } from "next/server";
++import { NextResponse } from "next/server";
+ import { buyItem, getShop } from "@/features/items/application/item-service";
+ import { AppError } from "@/shared/errors/app-error";
+ import { ZodError } from "zod";
+@@ -7,7 +7,6 @@ export const instant = false;
+ 
+ export async function GET() {
+   try {
+-    await connection();
+     return NextResponse.json({ shop: await getShop() });
+   } catch (error) {
+     if (error instanceof AppError) return NextResponse.json({ message: error.message }, { status: error.status });
+@@ -17,8 +16,15 @@ export async function GET() {
+ 
+ export async function POST(request: Request) {
+   try {
+-    await connection();
+-    return NextResponse.json({ inventory: await buyItem(await request.json()) });
++    const body = await request.json() as Record<string, unknown>;
++    const headerOperationId = request.headers.get("Idempotency-Key");
++    const bodyOperationId = typeof body.operationId === "string" ? body.operationId : undefined;
++    if (headerOperationId && bodyOperationId && headerOperationId !== bodyOperationId) {
++      return NextResponse.json({ code: "OPERATION_CONFLICT", message: "Operation key conflicts with request parameters." }, { status: 409 });
++    }
++    const operationId = headerOperationId ?? bodyOperationId;
++    if (!operationId) return NextResponse.json({ message: "Operation id is required." }, { status: 400 });
++    return NextResponse.json({ inventory: await buyItem({ ...body, operationId }) });
+   } catch (error) {
+     if (error instanceof ZodError) return NextResponse.json({ message: "Invalid shop request." }, { status: 400 });
+     if (error instanceof AppError) return NextResponse.json({ message: error.message }, { status: error.status });
+diff --git a/src/app/api/items/unequip/route.ts b/src/app/api/items/unequip/route.ts
+index 7ece112..b0d0d91 100644
+--- a/src/app/api/items/unequip/route.ts
++++ b/src/app/api/items/unequip/route.ts
+@@ -1,14 +1,15 @@
+-import { NextResponse, connection } from "next/server";
++import { NextResponse } from "next/server";
+ import { unequipItem } from "@/features/items/application/item-service";
+ import { AppError } from "@/shared/errors/app-error";
++import { ZodError } from "zod";
+ 
+ export const instant = false;
+ 
+ export async function POST(request: Request) {
+   try {
+-    await connection();
+     return NextResponse.json({ inventory: await unequipItem(await request.json()) });
+   } catch (error) {
++    if (error instanceof ZodError) return NextResponse.json({ message: "Invalid unequip request." }, { status: 400 });
+     if (error instanceof AppError) return NextResponse.json({ message: error.message }, { status: error.status });
+     console.error(error);
+     return NextResponse.json({ message: "Unequip failed." }, { status: 500 });
+diff --git a/src/features/items/application/item-service.test.ts b/src/features/items/application/item-service.test.ts
+new file mode 100644
+index 0000000..b13bcf0
+--- /dev/null
++++ b/src/features/items/application/item-service.test.ts
+@@ -0,0 +1,22 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { usesDemoItems } from "./item-service";
++
++describe("item persistence mode", () => {
++  afterEach(() => {
++    vi.unstubAllEnvs();
++  });
++
++  it("uses demo items only outside production", () => {
++    vi.stubEnv("NODE_ENV", "development");
++    vi.stubEnv("AUTH_MODE", "memory");
++    vi.stubEnv("DATABASE_URL", "");
++    expect(usesDemoItems()).toBe(true);
++  });
++
++  it("never selects demo persistence in production", () => {
++    vi.stubEnv("NODE_ENV", "production");
++    vi.stubEnv("AUTH_MODE", "memory");
++    vi.stubEnv("DATABASE_URL", "");
++    expect(usesDemoItems()).toBe(false);
++  });
++});
+diff --git a/src/features/items/application/item-service.ts b/src/features/items/application/item-service.ts
+index 9cd90ad..ef7f994 100644
+--- a/src/features/items/application/item-service.ts
++++ b/src/features/items/application/item-service.ts
+@@ -12,10 +12,29 @@ import {
+ } from "../infrastructure/demo-item-store";
+ import { setDemoCharacter } from "@/features/characters/infrastructure/demo-character-store";
+ import type { EquipmentSlot } from "../domain/types";
++import {
++  equipPersistedItem,
++  getPersistedInventory,
++  getPersistedShop,
++  purchasePersistedItem,
++  sellPersistedItem,
++  unequipPersistedItem,
++} from "../infrastructure/prisma-item-repository";
+ 
+-const shopSchema = z.object({ templateId: z.string().min(1).max(80) });
++const shopSchema = z.object({ templateId: z.string().min(1).max(80), operationId: z.string().min(1).max(128) });
+ const equipSchema = z.object({ itemInstanceId: z.string().min(1), slot: z.enum(["HELMET","CHEST","WEAPON","OFF_HAND","PANTS","GLOVES","BOOTS","SPECIAL_1","SPECIAL_2","SPECIAL_3"]).optional() });
+-const sellSchema = z.object({ itemInstanceId: z.string().min(1) });
++const sellSchema = z.object({ itemInstanceId: z.string().min(1), operationId: z.string().min(1).max(128) });
++
++export function usesDemoItems() {
++  return process.env.NODE_ENV !== "production"
++    && (process.env.AUTH_MODE === "memory" || !process.env.DATABASE_URL);
++}
++
++function requirePersistentDatabase() {
++  if (process.env.NODE_ENV === "production" && !process.env.DATABASE_URL) {
++    throw new AppError("Database persistence is required.", "DATABASE_UNAVAILABLE", 503);
++  }
++}
+ 
+ async function requireCharacter() {
+   const session = await getSession();
+@@ -26,12 +45,16 @@ async function requireCharacter() {
+ }
+ 
+ export async function getInventory() {
++  requirePersistentDatabase();
+   const { character } = await requireCharacter();
++  if (!usesDemoItems()) return getPersistedInventory(character.id);
+   return getDemoInventory(character.id);
+ }
+ 
+ export async function getShop() {
++  requirePersistentDatabase();
+   await requireCharacter();
++  if (!usesDemoItems()) return getPersistedShop();
+   return DEMO_TEMPLATES.map((template) => ({
+     id: template.id,
+     name: template.name,
+@@ -44,8 +67,10 @@ export async function getShop() {
+ }
+ 
+ export async function buyItem(input: unknown) {
+-  const { templateId } = shopSchema.parse(input);
++  const { templateId, operationId } = shopSchema.parse(input);
++  requirePersistentDatabase();
+   const { session, character } = await requireCharacter();
++  if (!usesDemoItems()) return purchasePersistedItem(character.id, templateId, operationId);
+   const template = getDemoTemplate(templateId);
+   if (!template?.active) throw new AppError("Item template is unavailable.", "ITEM_UNAVAILABLE", 404);
+   if (character.goldMinor < template.baseBuyPrice) throw new AppError("Insufficient gold.", "INSUFFICIENT_GOLD", 402);
+@@ -64,8 +89,10 @@ export async function buyItem(input: unknown) {
+ }
+ 
+ export async function sellItem(input: unknown) {
+-  const { itemInstanceId } = sellSchema.parse(input);
++  const { itemInstanceId, operationId } = sellSchema.parse(input);
++  requirePersistentDatabase();
+   const { session, character } = await requireCharacter();
++  if (!usesDemoItems()) return sellPersistedItem(character.id, itemInstanceId, operationId);
+   const inventory = getDemoInventory(character.id);
+   const item = inventory.entries.find((entry) => entry.id === itemInstanceId);
+   if (!item) throw new AppError("Item is not owned or is equipped.", "ITEM_NOT_FOUND", 404);
+@@ -81,7 +108,9 @@ export async function sellItem(input: unknown) {
+ 
+ export async function equipItem(input: unknown) {
+   const { itemInstanceId, slot } = equipSchema.parse(input);
++  requirePersistentDatabase();
+   const { character } = await requireCharacter();
++  if (!usesDemoItems()) return equipPersistedItem(character.id, itemInstanceId, slot as EquipmentSlot | undefined);
+   const inventory = getDemoInventory(character.id);
+   const item = inventory.entries.find((entry) => entry.id === itemInstanceId);
+   if (!item) throw new AppError("Item is not in inventory.", "ITEM_NOT_FOUND", 404);
+@@ -95,7 +124,9 @@ export async function unequipItem(input: unknown) {
+   const { slot } = z.object({
+     slot: z.enum(["HELMET","CHEST","WEAPON","OFF_HAND","PANTS","GLOVES","BOOTS","SPECIAL_1","SPECIAL_2","SPECIAL_3"]),
+   }).parse(input);
++  requirePersistentDatabase();
+   const { character } = await requireCharacter();
++  if (!usesDemoItems()) return unequipPersistedItem(character.id, slot as EquipmentSlot);
+   unequipDemoItem(character.id, slot as EquipmentSlot);
+   return getDemoInventory(character.id);
+ }
+diff --git a/src/features/items/infrastructure/prisma-item-repository.integration.test.ts b/src/features/items/infrastructure/prisma-item-repository.integration.test.ts
+new file mode 100644
+index 0000000..cb93122
+--- /dev/null
++++ b/src/features/items/infrastructure/prisma-item-repository.integration.test.ts
+@@ -0,0 +1,559 @@
++import { PrismaClient } from "@prisma/client";
++import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
++import { prisma } from "@/infrastructure/database/client";
++import { AppError } from "@/shared/errors/app-error";
++import {
++  equipPersistedItem,
++  getPersistedInventory,
++  purchasePersistedItem,
++  sellPersistedItem,
++  unequipPersistedItem,
++} from "./prisma-item-repository";
++import { assertSafeIntegrationDatabaseEnvironment } from "./test-database-safety";
++
++const databaseUrl = assertSafeIntegrationDatabaseEnvironment({
++  DATABASE_URL: process.env.DATABASE_URL,
++  TEST_DATABASE_URL: process.env.TEST_DATABASE_URL,
++  OTHMAR_PRODUCTION_DATABASE_URL: process.env.OTHMAR_PRODUCTION_DATABASE_URL,
++});
++
++describe.sequential("PostgreSQL item persistence", () => {
++  let userId: string;
++  let characterId: string;
++  let secondUserId: string;
++  let secondCharacterId: string;
++  let testTemplateIds: string[] = [];
++
++  beforeAll(async () => {
++    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
++    testTemplateIds = [
++      `test-level-sword-${suffix}`,
++      `test-twohand-sword-${suffix}`,
++      `test-shield-${suffix}`,
++      `test-history-sword-${suffix}`,
++      `test-removed-sword-${suffix}`,
++    ];
++    const fixture = await prisma.$transaction(async (tx) => {
++      const user = await tx.user.create({
++        data: { email: `primary-${suffix}@item-test.invalid`, passwordHash: "test", name: "Primary" },
++      });
++      const character = await tx.character.create({
++        data: { userId: user.id, name: `Primary-${suffix}`, race: "VALKOR", level: 20, goldMinor: 10000 },
++      });
++      const secondUser = await tx.user.create({
++        data: { email: `secondary-${suffix}@item-test.invalid`, passwordHash: "test", name: "Secondary" },
++      });
++      const secondCharacter = await tx.character.create({
++        data: { userId: secondUser.id, name: `Secondary-${suffix}`, race: "MORVATH", level: 20, goldMinor: 10000 },
++      });
++      return { user, character, secondUser, secondCharacter };
++    });
++    userId = fixture.user.id;
++    characterId = fixture.character.id;
++    secondUserId = fixture.secondUser.id;
++    secondCharacterId = fixture.secondCharacter.id;
++    await prisma.itemTemplate.createMany({
++      data: [
++        {
++          id: testTemplateIds[0],
++          slug: testTemplateIds[0],
++          name: "Test Level Sword",
++          description: "Test-only required-level sword",
++          category: "WEAPON",
++          type: "Sword",
++          behavior: "EQUIPMENT",
++          equipmentSlot: "WEAPON",
++          handType: "ONE_HANDED",
++          stackable: false,
++          maxStackSize: 1,
++          requiredLevel: 99,
++          baseStats: { physicalDamage: 12 },
++          allowedAffixes: [],
++          baseBuyPrice: 120,
++          baseSellPrice: 60,
++          active: true,
++        },
++        {
++          id: testTemplateIds[1],
++          slug: testTemplateIds[1],
++          name: "Test Two-Handed Sword",
++          description: "Test-only two-handed sword",
++          category: "WEAPON",
++          type: "Sword",
++          behavior: "EQUIPMENT",
++          equipmentSlot: "WEAPON",
++          handType: "TWO_HANDED",
++          stackable: false,
++          maxStackSize: 1,
++          requiredLevel: 1,
++          baseStats: { physicalDamage: 14 },
++          allowedAffixes: [],
++          baseBuyPrice: 120,
++          baseSellPrice: 60,
++          active: true,
++        },
++        {
++          id: testTemplateIds[2],
++          slug: testTemplateIds[2],
++          name: "Test Shield",
++          description: "Test-only off-hand shield",
++          category: "OFF_HAND",
++          type: "Shield",
++          behavior: "EQUIPMENT",
++          equipmentSlot: "OFF_HAND",
++          handType: "ONE_HANDED",
++          stackable: false,
++          maxStackSize: 1,
++          requiredLevel: 1,
++          baseStats: { armor: 5 },
++          allowedAffixes: [],
++          baseBuyPrice: 50,
++          baseSellPrice: 25,
++          active: true,
++        },
++        {
++          id: testTemplateIds[3],
++          slug: testTemplateIds[3],
++          name: "Test History Sword",
++          description: "Test-only history sword",
++          category: "WEAPON",
++          type: "Sword",
++          behavior: "EQUIPMENT",
++          equipmentSlot: "WEAPON",
++          handType: "ONE_HANDED",
++          stackable: false,
++          maxStackSize: 1,
++          requiredLevel: 1,
++          baseStats: { physicalDamage: 10 },
++          allowedAffixes: [],
++          baseBuyPrice: 100,
++          baseSellPrice: 50,
++          active: true,
++        },
++        {
++          id: testTemplateIds[4],
++          slug: testTemplateIds[4],
++          name: "Test Removed Sword",
++          description: "Test-only replay sword",
++          category: "WEAPON",
++          type: "Sword",
++          behavior: "EQUIPMENT",
++          equipmentSlot: "WEAPON",
++          handType: "ONE_HANDED",
++          stackable: false,
++          maxStackSize: 1,
++          requiredLevel: 1,
++          baseStats: { physicalDamage: 11 },
++          allowedAffixes: [],
++          baseBuyPrice: 110,
++          baseSellPrice: 55,
++          active: true,
++        },
++      ],
++      skipDuplicates: true,
++    });
++  });
++
++  afterAll(async () => {
++    const characterIds = [characterId, secondCharacterId].filter(Boolean);
++    const userIds = [userId, secondUserId].filter(Boolean);
++    try {
++      try {
++        await prisma.shopTransaction.deleteMany({ where: { characterId: { in: characterIds } } });
++      } finally {
++        try {
++          await prisma.characterEquipment.deleteMany({ where: { characterId: { in: characterIds } } });
++        } finally {
++          try {
++            await prisma.inventoryEntry.deleteMany({
++              where: { inventory: { characterId: { in: characterIds } } },
++            });
++          } finally {
++            try {
++              await prisma.itemInstance.deleteMany({
++                where: {
++                  OR: [
++                    { ownerCharacterId: { in: characterIds } },
++                    { templateId: { in: testTemplateIds } },
++                  ],
++                },
++              });
++            } finally {
++              try {
++                await prisma.inventory.deleteMany({ where: { characterId: { in: characterIds } } });
++              } finally {
++                await prisma.user.deleteMany({ where: { id: { in: userIds } } });
++              }
++            }
++          }
++        }
++      }
++    } finally {
++      await prisma.itemTemplate.deleteMany({ where: { id: { in: testTemplateIds } } });
++    }
++  });
++
++  beforeEach(async () => {
++    await prisma.shopTransaction.deleteMany({
++      where: { characterId: { in: [characterId, secondCharacterId].filter(Boolean) } },
++    });
++    await prisma.characterEquipment.deleteMany({
++      where: { characterId: { in: [characterId, secondCharacterId].filter(Boolean) } },
++    });
++    await prisma.inventoryEntry.deleteMany({
++      where: { inventory: { characterId: { in: [characterId, secondCharacterId].filter(Boolean) } } },
++    });
++    await prisma.itemInstance.deleteMany({
++      where: { ownerCharacterId: { in: [characterId, secondCharacterId].filter(Boolean) } },
++    });
++    await prisma.inventory.upsert({
++      where: { characterId },
++      create: { characterId, capacity: 20 },
++      update: { capacity: 20 },
++    });
++    await prisma.inventory.upsert({
++      where: { characterId: secondCharacterId },
++      create: { characterId: secondCharacterId, capacity: 20 },
++      update: { capacity: 20 },
++    });
++    await prisma.character.update({ where: { id: characterId }, data: { goldMinor: 10000, level: 20 } });
++    await prisma.character.update({ where: { id: secondCharacterId }, data: { goldMinor: 10000, level: 20 } });
++  });
++
++  it("persists generated instances through purchase, equip, restart and unequip", async () => {
++    const key = `purchase-restart-${characterId}`;
++    await purchasePersistedItem(characterId, "iron-sword", key);
++    const first = await getPersistedInventory(characterId);
++    const sword = first.entries.find((item) => item.templateId === "iron-sword");
++    expect(sword).toBeTruthy();
++    expect(sword?.baseStats).toBeDefined();
++    const originalStats = sword?.baseStats;
++
++    await equipPersistedItem(characterId, sword!.id, "WEAPON");
++    const fresh = new PrismaClient({ datasourceUrl: databaseUrl });
++    try {
++      const equipped = await fresh.characterEquipment.findFirst({
++        where: { characterId, slot: "WEAPON" },
++        include: { item: true },
++      });
++      expect(equipped?.item.id).toBe(sword!.id);
++      expect(equipped?.item.generatedBaseStats).toEqual(originalStats);
++    } finally {
++      await fresh.$disconnect();
++    }
++
++    await unequipPersistedItem(characterId, "WEAPON");
++    const returned = await getPersistedInventory(characterId);
++    expect(returned.equipment.WEAPON).toBeUndefined();
++    expect(returned.entries.find((item) => item.id === sword!.id)).toBeTruthy();
++  });
++
++  it("makes repeated purchase and sale requests idempotent", async () => {
++    const purchaseKey = `purchase-repeat-${characterId}`;
++    await purchasePersistedItem(characterId, "health-potion", purchaseKey);
++    await purchasePersistedItem(characterId, "health-potion", purchaseKey);
++    await purchasePersistedItem(characterId, "health-potion", `purchase-second-${characterId}`);
++    const inventory = await getPersistedInventory(characterId);
++    const potion = inventory.entries.find((item) => item.templateId === "health-potion");
++    expect(potion?.quantity).toBe(2);
++    expect(await prisma.shopTransaction.count({ where: { operationKey: purchaseKey } })).toBe(1);
++
++    const before = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    const saleKey = `sale-repeat-${characterId}`;
++    await sellPersistedItem(characterId, potion!.id, saleKey);
++    await sellPersistedItem(characterId, potion!.id, saleKey);
++    const after = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    expect(after.goldMinor - before.goldMinor).toBe(8);
++    expect(await prisma.shopTransaction.count({ where: { operationKey: saleKey } })).toBe(1);
++  });
++
++  it("rolls back insufficient currency, full inventory and invalid equipment operations", async () => {
++    await prisma.character.update({ where: { id: characterId }, data: { goldMinor: 0 } });
++    await expect(purchasePersistedItem(characterId, "iron-sword", `insufficient-${characterId}`))
++      .rejects.toMatchObject({ code: "INSUFFICIENT_GOLD" });
++
++    await prisma.character.update({ where: { id: characterId }, data: { goldMinor: 10000 } });
++    await prisma.inventory.update({ where: { characterId }, data: { capacity: 1 } });
++    await purchasePersistedItem(characterId, "health-potion", `full-empty-${characterId}`);
++    await expect(purchasePersistedItem(characterId, "iron-sword", `full-${characterId}`))
++      .rejects.toMatchObject({ code: "INVENTORY_FULL" });
++    await prisma.inventory.update({ where: { characterId }, data: { capacity: 20 } });
++
++    const inventory = await getPersistedInventory(characterId);
++    const ownedSword = inventory.entries.find((item) => item.templateId === "iron-sword");
++    if (ownedSword) {
++      await expect(equipPersistedItem(secondCharacterId, ownedSword.id, "WEAPON"))
++        .rejects.toBeInstanceOf(AppError);
++    }
++
++    await purchasePersistedItem(characterId, testTemplateIds[0], `level-test-${characterId}`);
++    const sword = (await getPersistedInventory(characterId)).entries.find((item) => item.templateId === testTemplateIds[0]);
++    if (sword) {
++      await expect(equipPersistedItem(characterId, sword.id, "WEAPON"))
++        .rejects.toMatchObject({ code: "LEVEL_REQUIRED" });
++    }
++  });
++
++  it("prevents selling equipped or cross-character items and blocks concurrent double sale", async () => {
++    await purchasePersistedItem(characterId, "iron-sword", `sale-source-${characterId}`);
++    const inventory = await getPersistedInventory(characterId);
++    const sword = inventory.entries.find((item) => item.templateId === "iron-sword");
++    expect(sword).toBeTruthy();
++    await equipPersistedItem(characterId, sword!.id, "WEAPON");
++    await expect(sellPersistedItem(characterId, sword!.id, `sale-equipped-${characterId}`))
++      .rejects.toMatchObject({ code: "ITEM_EQUIPPED" });
++
++    await unequipPersistedItem(characterId, "WEAPON");
++    const before = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    const results = await Promise.allSettled([
++      sellPersistedItem(characterId, sword!.id, `concurrent-sale-a-${characterId}`),
++      sellPersistedItem(characterId, sword!.id, `concurrent-sale-b-${characterId}`),
++    ]);
++    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
++    const after = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    expect(after.goldMinor - before.goldMinor).toBe(60);
++
++    await expect(equipPersistedItem(secondCharacterId, sword!.id, "WEAPON"))
++      .rejects.toBeInstanceOf(AppError);
++  });
++
++  it("enforces database cross-location and global-instance invariants", async () => {
++    await purchasePersistedItem(characterId, "iron-sword", `invariant-${characterId}`);
++    const inventory = await getPersistedInventory(characterId);
++    const sword = inventory.entries.find((item) => item.templateId === "iron-sword");
++    expect(sword).toBeTruthy();
++
++    await equipPersistedItem(characterId, sword!.id, "WEAPON");
++    await expect(prisma.inventoryEntry.create({
++      data: {
++        inventoryId: (await prisma.inventory.findUniqueOrThrow({ where: { characterId } })).id,
++        itemInstanceId: sword!.id,
++        quantity: 1,
++        slotIndex: 19,
++      },
++    })).rejects.toBeTruthy();
++    await unequipPersistedItem(characterId, "WEAPON");
++
++    const secondInventory = await prisma.inventory.upsert({
++      where: { characterId: secondCharacterId },
++      create: { characterId: secondCharacterId, capacity: 20 },
++      update: {},
++    });
++    await expect(prisma.inventoryEntry.create({
++      data: {
++        inventoryId: secondInventory.id,
++        itemInstanceId: sword!.id,
++        quantity: 1,
++        slotIndex: 0,
++      },
++    })).rejects.toBeTruthy();
++  });
++
++  it("prevents repeated operation keys from crossing characters or operation types", async () => {
++    const purchaseKey = `cross-character-${characterId}`;
++    await purchasePersistedItem(characterId, "health-potion", purchaseKey);
++    await expect(purchasePersistedItem(secondCharacterId, "health-potion", purchaseKey))
++      .rejects.toMatchObject({ code: "OPERATION_CONFLICT" });
++
++    const inventory = await getPersistedInventory(characterId);
++    const potion = inventory.entries.find((item) => item.templateId === "health-potion");
++    expect(potion).toBeTruthy();
++    await expect(sellPersistedItem(characterId, potion!.id, purchaseKey))
++      .rejects.toMatchObject({ code: "OPERATION_CONFLICT" });
++  });
++
++  it("replays purchase after template removal without another charge", async () => {
++    const key = `deleted-template-purchase-${characterId}`;
++    const removedTemplateId = testTemplateIds[4];
++    await purchasePersistedItem(characterId, removedTemplateId, key);
++    const inventory = await getPersistedInventory(characterId);
++    const sword = inventory.entries.find((item) => item.templateId === removedTemplateId);
++    expect(sword).toBeTruthy();
++    await sellPersistedItem(characterId, sword!.id, `cleanup-sword-${characterId}`);
++    await prisma.itemTemplate.delete({ where: { id: removedTemplateId } });
++    const before = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    const replay = await purchasePersistedItem(characterId, removedTemplateId, key);
++    const after = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    expect(replay.entries).toBeDefined();
++    expect(after.goldMinor).toBe(before.goldMinor);
++    expect(await prisma.shopTransaction.count({ where: { operationKey: key } })).toBe(1);
++  });
++
++  it("replays sale after the final item instance is removed without another credit", async () => {
++    await purchasePersistedItem(characterId, "iron-sword", `sale-instance-purchase-${characterId}`);
++    const inventory = await getPersistedInventory(characterId);
++    const sword = inventory.entries.find((item) => item.templateId === "iron-sword");
++    expect(sword).toBeTruthy();
++    const key = `deleted-instance-sale-${characterId}`;
++    const before = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    await sellPersistedItem(characterId, sword!.id, key);
++    const afterSale = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    expect(afterSale.goldMinor - before.goldMinor).toBe(60);
++
++    const replay = await sellPersistedItem(characterId, sword!.id, key);
++    const afterReplay = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    expect(replay.entries).toBeDefined();
++    expect(afterReplay.goldMinor).toBe(afterSale.goldMinor);
++    expect(await prisma.shopTransaction.count({ where: { operationKey: key } })).toBe(1);
++  });
++
++  it("rejects same keys used with different purchase, sale or cross-character parameters", async () => {
++    const purchaseKey = `different-purchase-${characterId}`;
++    await purchasePersistedItem(characterId, "iron-sword", purchaseKey);
++    await expect(purchasePersistedItem(characterId, "health-potion", purchaseKey))
++      .rejects.toMatchObject({ code: "OPERATION_CONFLICT" });
++    await expect(purchasePersistedItem(secondCharacterId, "iron-sword", purchaseKey))
++      .rejects.toMatchObject({ code: "OPERATION_CONFLICT" });
++
++    await purchasePersistedItem(characterId, "health-potion", `sale-key-source-${characterId}`);
++    const potionInventory = await getPersistedInventory(characterId);
++    const potion = potionInventory.entries.find((item) => item.templateId === "health-potion");
++    await expect(sellPersistedItem(characterId, potion!.id, purchaseKey))
++      .rejects.toMatchObject({ code: "OPERATION_CONFLICT" });
++
++    await purchasePersistedItem(characterId, "iron-sword", `same-sale-source-a-${characterId}`);
++    await purchasePersistedItem(characterId, "iron-sword", `same-sale-source-b-${characterId}`);
++    const swordInventory = await getPersistedInventory(characterId);
++    const swords = swordInventory.entries.filter((item) => item.templateId === "iron-sword");
++    const saleKey = `different-sale-${characterId}`;
++    expect(swords.length).toBeGreaterThanOrEqual(2);
++    await sellPersistedItem(characterId, swords[0].id, saleKey);
++    await expect(sellPersistedItem(characterId, swords[1].id, saleKey))
++      .rejects.toMatchObject({ code: "OPERATION_CONFLICT" });
++  });
++
++  it("stacks only compatible generated properties and preserves stack separation", async () => {
++    await purchasePersistedItem(characterId, "health-potion", `stack-a-${characterId}`);
++    await purchasePersistedItem(characterId, "health-potion", `stack-b-${characterId}`);
++    let inventory = await getPersistedInventory(characterId);
++    let potions = inventory.entries.filter((item) => item.templateId === "health-potion");
++    expect(potions).toHaveLength(1);
++    expect(potions[0].quantity).toBe(2);
++
++    await prisma.character.update({ where: { id: characterId }, data: { level: 10 } });
++    await purchasePersistedItem(characterId, "health-potion", `stack-level-${characterId}`);
++    inventory = await getPersistedInventory(characterId);
++    potions = inventory.entries.filter((item) => item.templateId === "health-potion");
++    expect(potions).toHaveLength(2);
++  });
++
++  it("preserves transaction history snapshots after item and template removal", async () => {
++    const historyTemplateId = testTemplateIds[3];
++    await purchasePersistedItem(characterId, historyTemplateId, `history-purchase-${characterId}`);
++    const inventory = await getPersistedInventory(characterId);
++    const sword = inventory.entries.find((item) => item.templateId === historyTemplateId);
++    await sellPersistedItem(characterId, sword!.id, `history-sale-${characterId}`);
++    await prisma.itemTemplate.delete({ where: { id: historyTemplateId } });
++
++    const purchase = await prisma.shopTransaction.findUnique({
++      where: { operationKey: `history-purchase-${characterId}` },
++    });
++    const sale = await prisma.shopTransaction.findUnique({
++      where: { operationKey: `history-sale-${characterId}` },
++    });
++    expect(purchase?.templateSnapshot).toBeTruthy();
++    expect(purchase?.itemSnapshot).toBeTruthy();
++    expect(purchase?.itemTemplateId).toBeNull();
++    expect(sale?.templateSnapshot).toBeTruthy();
++    expect(sale?.itemSnapshot).toBeTruthy();
++    expect(sale?.itemTemplateId).toBeNull();
++
++  });
++
++  it("protects capacity from inconsistent lower values and out-of-range slots", async () => {
++    await purchasePersistedItem(characterId, "iron-sword", `capacity-sword-${characterId}`);
++    await purchasePersistedItem(characterId, "health-potion", `capacity-potion-${characterId}`);
++    await expect(prisma.inventory.update({
++      where: { characterId },
++      data: { capacity: 1 },
++    })).rejects.toBeTruthy();
++
++    const inventory = await prisma.inventory.findUniqueOrThrow({ where: { characterId } });
++    const potion = await prisma.inventoryEntry.findFirst({
++      where: { inventoryId: inventory.id },
++    });
++    expect(potion).toBeTruthy();
++    await expect(prisma.inventoryEntry.update({
++      where: { id: potion!.id },
++      data: { slotIndex: inventory.capacity + 5 },
++    })).rejects.toBeTruthy();
++  });
++
++  it("concurrently protects purchase, equip and unequip operations", async () => {
++    const conflictKey = `concurrent-different-params-${characterId}`;
++    const conflictBefore = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    const conflictResults = await Promise.allSettled([
++      purchasePersistedItem(characterId, "iron-sword", conflictKey),
++      purchasePersistedItem(characterId, "health-potion", conflictKey),
++    ]);
++    expect(conflictResults.filter((result) => result.status === "fulfilled").length).toBeLessThanOrEqual(1);
++    expect(conflictResults.filter((result) => result.status === "rejected").length).toBeGreaterThanOrEqual(1);
++    const conflictAfter = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    const currencyEffect = conflictBefore.goldMinor - conflictAfter.goldMinor;
++    expect([0, 20, 120]).toContain(currencyEffect);
++    expect(await prisma.shopTransaction.count({ where: { operationKey: conflictKey } })).toBeLessThanOrEqual(1);
++
++    const purchaseBefore = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    const sameKey = `concurrent-purchase-${characterId}`;
++    const purchaseResults = await Promise.allSettled([
++      purchasePersistedItem(characterId, "iron-sword", sameKey),
++      purchasePersistedItem(characterId, "iron-sword", sameKey),
++    ]);
++    expect(purchaseResults.filter((result) => result.status === "fulfilled").length).toBeGreaterThanOrEqual(1);
++    const purchaseAfter = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
++    expect(purchaseBefore.goldMinor - purchaseAfter.goldMinor).toBe(120);
++    expect(await prisma.shopTransaction.count({ where: { operationKey: sameKey } })).toBe(1);
++
++    const inventory = await getPersistedInventory(characterId);
++    const sword = inventory.entries.find((item) => item.templateId === "iron-sword");
++    expect(sword).toBeTruthy();
++
++    const equipResults = await Promise.allSettled([
++      equipPersistedItem(characterId, sword!.id, "WEAPON"),
++      equipPersistedItem(characterId, sword!.id, "WEAPON"),
++    ]);
++    expect(equipResults.filter((result) => result.status === "fulfilled").length).toBeGreaterThanOrEqual(1);
++    expect(await prisma.characterEquipment.count({
++      where: { characterId, itemInstanceId: sword!.id, slot: "WEAPON" },
++    })).toBe(1);
++
++    const unequipResults = await Promise.allSettled([
++      unequipPersistedItem(characterId, "WEAPON"),
++      unequipPersistedItem(characterId, "WEAPON"),
++    ]);
++    expect(unequipResults.filter((result) => result.status === "fulfilled").length).toBe(1);
++    expect(await prisma.characterEquipment.count({
++      where: { characterId, slot: "WEAPON" },
++    })).toBe(0);
++  });
++
++  it("enforces two-handed equipment conflicts and unequip capacity rollback", async () => {
++    const twoHandTemplateId = testTemplateIds[1];
++    const shieldTemplateId = testTemplateIds[2];
++    await purchasePersistedItem(characterId, twoHandTemplateId, `twohand-sword-${characterId}`);
++    await purchasePersistedItem(characterId, shieldTemplateId, `offhand-${characterId}`);
++    const inventory = await getPersistedInventory(characterId);
++    const sword = inventory.entries.find((item) => item.templateId === twoHandTemplateId);
++    const shield = inventory.entries.find((item) => item.name === "Test Shield");
++    expect(sword).toBeTruthy();
++    expect(shield).toBeTruthy();
++
++    await equipPersistedItem(characterId, shield!.id, "OFF_HAND");
++    await equipPersistedItem(characterId, sword!.id, "WEAPON");
++    const afterTwoHanded = await getPersistedInventory(characterId);
++    expect(afterTwoHanded.equipment.WEAPON?.id).toBe(sword!.id);
++    expect(afterTwoHanded.equipment.OFF_HAND).toBeUndefined();
++    expect(afterTwoHanded.entries.find((item) => item.id === shield!.id)).toBeTruthy();
++    await expect(equipPersistedItem(characterId, shield!.id, "OFF_HAND"))
++      .rejects.toMatchObject({ code: "TWO_HANDED_CONFLICT" });
++
++    await unequipPersistedItem(characterId, "WEAPON");
++    await purchasePersistedItem(characterId, "health-potion", `fill-before-unequip-${characterId}`);
++    await equipPersistedItem(characterId, shield!.id, "OFF_HAND");
++    for (let index = 0; index < 18; index += 1) {
++      await purchasePersistedItem(characterId, "iron-sword", `fill-sword-${characterId}-${index}`);
++    }
++    await expect(unequipPersistedItem(characterId, "OFF_HAND"))
++      .rejects.toMatchObject({ code: "INVENTORY_FULL" });
++  });
++});
+diff --git a/src/features/items/infrastructure/prisma-item-repository.test.ts b/src/features/items/infrastructure/prisma-item-repository.test.ts
+new file mode 100644
+index 0000000..c0ba34c
+--- /dev/null
++++ b/src/features/items/infrastructure/prisma-item-repository.test.ts
+@@ -0,0 +1,14 @@
++import { describe, expect, it } from "vitest";
++import { validateOperationKey } from "./prisma-item-repository";
++
++describe("operation key validation", () => {
++  it("rejects empty and oversized repository operation keys", () => {
++    expect(() => validateOperationKey("")).toThrow();
++    expect(() => validateOperationKey("   ")).toThrow();
++    expect(() => validateOperationKey("x".repeat(129))).toThrow();
++  });
++
++  it("accepts a bounded non-empty operation key", () => {
++    expect(validateOperationKey("purchase-123")).toBe("purchase-123");
++  });
++});
+diff --git a/src/features/items/infrastructure/prisma-item-repository.ts b/src/features/items/infrastructure/prisma-item-repository.ts
+new file mode 100644
+index 0000000..8256ef0
+--- /dev/null
++++ b/src/features/items/infrastructure/prisma-item-repository.ts
+@@ -0,0 +1,575 @@
++import { Prisma } from "@prisma/client";
++import { prisma } from "@/infrastructure/database/client";
++import { AppError } from "@/shared/errors/app-error";
++import { generateItemInstance } from "../domain/generator";
++import { secureSeed } from "../domain/rng";
++import type { EquipmentSlot, ItemRarity, ItemTemplate } from "../domain/types";
++import type { InventoryDto, ItemDto } from "../contracts/item";
++
++const equipmentSlots: EquipmentSlot[] = [
++  "HELMET", "CHEST", "WEAPON", "OFF_HAND", "PANTS", "GLOVES", "BOOTS",
++  "SPECIAL_1", "SPECIAL_2", "SPECIAL_3",
++];
++
++export function validateOperationKey(operationKey: string) {
++  if (typeof operationKey !== "string" || operationKey.trim().length === 0) {
++    throw new AppError("Operation id is required.", "INVALID_OPERATION_ID", 400);
++  }
++  if (operationKey.length > 128) {
++    throw new AppError("Operation id is too long.", "INVALID_OPERATION_ID", 400);
++  }
++  return operationKey;
++}
++
++function stackPropertiesMatch(
++  left: { rarity: ItemRarity; itemLevel: number; generatedBaseStats: unknown; generatedAffixes: unknown },
++  right: { rarity: ItemRarity; itemLevel: number; generatedBaseStats: unknown; generatedAffixes: unknown },
++) {
++  return left.rarity === right.rarity
++    && left.itemLevel === right.itemLevel
++    && JSON.stringify(left.generatedBaseStats) === JSON.stringify(right.generatedBaseStats)
++    && JSON.stringify(left.generatedAffixes) === JSON.stringify(right.generatedAffixes);
++}
++
++function isOperationKeyP2002(error: Prisma.PrismaClientKnownRequestError) {
++  const meta = error.meta as { target?: string | string[]; constraint?: string } | undefined;
++  const target = meta?.target;
++  const targetMatches = target === "operationKey"
++    || (Array.isArray(target) && target.includes("operationKey"))
++    || (typeof target === "string" && target.includes("operationKey"));
++  const constraintMatches = typeof meta?.constraint === "string"
++    && (meta.constraint === "ShopTransaction_operationKey_key"
++      || meta.constraint.includes("operationKey"));
++  return targetMatches || constraintMatches;
++}
++
++async function replayPurchaseOperation(characterId: string, templateId: string, operationKey: string) {
++  const existing = await prisma.shopTransaction.findUnique({ where: { operationKey } });
++  if (!existing) return null;
++  if (existing.characterId !== characterId || existing.type !== "PURCHASE")
++    throw new AppError("Operation key conflicts with an existing operation.", "OPERATION_CONFLICT", 409);
++  const parameters = existing.parametersSnapshot as { templateId?: string } | null;
++  if (parameters?.templateId !== templateId)
++    throw new AppError("Operation key was used with different parameters.", "OPERATION_CONFLICT", 409);
++  return buildPersistedInventoryFromGlobal(characterId);
++}
++
++async function replaySaleOperation(characterId: string, itemInstanceId: string, operationKey: string) {
++  const existing = await prisma.shopTransaction.findUnique({ where: { operationKey } });
++  if (!existing) return null;
++  if (existing.characterId !== characterId || existing.type !== "SALE")
++    throw new AppError("Operation key conflicts with an existing operation.", "OPERATION_CONFLICT", 409);
++  const parameters = existing.parametersSnapshot as { itemInstanceId?: string } | null;
++  if (parameters?.itemInstanceId !== itemInstanceId)
++    throw new AppError("Operation key was used with different parameters.", "OPERATION_CONFLICT", 409);
++  return buildPersistedInventoryFromGlobal(characterId);
++}
++
++async function buildPersistedInventoryFromGlobal(characterId: string) {
++  return prisma.$transaction(async (tx) => {
++    const inventory = await tx.inventory.findUnique({
++      where: { characterId },
++      include: { entries: { include: { item: { include: { template: true } } } } },
++    });
++    if (!inventory) return { capacity: 20, entries: [], equipment: {} } satisfies InventoryDto;
++    return buildPersistedInventory(tx, inventory, characterId);
++  });
++}
++
++function toTemplate(row: {
++  id: string;
++  slug: string;
++  name: string;
++  description: string;
++  category: "WEAPON" | "OFF_HAND" | "ARMOR" | "SPECIAL" | "CONSUMABLE";
++  type: string;
++  behavior: "EQUIPMENT" | "CONSUMABLE";
++  equipmentSlot: EquipmentSlot | null;
++  handType: "ONE_HANDED" | "TWO_HANDED" | null;
++  stackable: boolean;
++  maxStackSize: number;
++  requiredLevel: number;
++  baseStats: unknown;
++  allowedAffixes: unknown;
++  damageType: string | null;
++  primaryAttribute: string | null;
++  minDamage: number | null;
++  maxDamage: number | null;
++  healingEffect: number | null;
++  baseBuyPrice: number;
++  baseSellPrice: number;
++  active: boolean;
++}): ItemTemplate {
++  return {
++    id: row.id,
++    slug: row.slug,
++    name: row.name,
++    description: row.description,
++    category: row.category,
++    type: row.type,
++    behavior: row.behavior,
++    equipmentSlot: row.equipmentSlot,
++    handType: row.handType,
++    stackable: row.stackable,
++    maxStackSize: row.maxStackSize,
++    requiredLevel: row.requiredLevel,
++    baseStats: row.baseStats as Record<string, number>,
++    allowedAffixes: row.allowedAffixes as ItemTemplate["allowedAffixes"],
++    baseBuyPrice: row.baseBuyPrice,
++    baseSellPrice: row.baseSellPrice,
++    active: row.active,
++    damageType: row.damageType as "PHYSICAL" | "MAGICAL" | undefined,
++    primaryAttribute: row.primaryAttribute as "strength" | "agility" | "intelligence" | undefined,
++    minDamage: row.minDamage ?? undefined,
++    maxDamage: row.maxDamage ?? undefined,
++    healingEffect: row.healingEffect ?? undefined,
++  };
++}
++
++function toItemDto(
++  instance: { id: string; rarity: ItemRarity; itemLevel: number; generatedBaseStats: unknown; generatedAffixes: unknown; template: Parameters<typeof toTemplate>[0] },
++  template: ItemTemplate,
++  quantity: number,
++  slotIndex: number | null,
++  equippedSlot: EquipmentSlot | null,
++): ItemDto {
++  return {
++    id: instance.id,
++    templateId: template.id,
++    name: template.name,
++    description: template.description,
++    category: template.category,
++    type: template.type,
++    rarity: instance.rarity,
++    itemLevel: instance.itemLevel,
++    requiredLevel: template.requiredLevel,
++    equipmentSlot: template.equipmentSlot,
++    handType: template.handType,
++    baseStats: instance.generatedBaseStats as Record<string, number>,
++    affixes: (instance.generatedAffixes as Array<{ stat: string; modifierType: string; value: number }>).map((affix) => ({
++      stat: affix.stat,
++      modifierType: affix.modifierType,
++      value: affix.value,
++    })),
++    quantity,
++    stackable: template.stackable,
++    slotIndex,
++    equippedSlot,
++    baseBuyPrice: template.baseBuyPrice,
++    baseSellPrice: template.baseSellPrice,
++  };
++}
++
++async function findInventory(tx: Prisma.TransactionClient, characterId: string) {
++  return tx.inventory.upsert({
++    where: { characterId },
++    create: { characterId, capacity: 20 },
++    update: {},
++    include: { entries: { include: { item: { include: { template: true } } } } },
++  });
++}
++
++export async function getPersistedShop() {
++  const templates = await prisma.itemTemplate.findMany({ where: { active: true }, orderBy: { name: "asc" } });
++  return templates.map((row) => {
++    const template = toTemplate(row);
++    return {
++      id: template.id,
++      name: template.name,
++      description: template.description,
++      category: template.category,
++      type: template.type,
++      baseBuyPrice: template.baseBuyPrice,
++      baseSellPrice: template.baseSellPrice,
++    };
++  });
++}
++
++export async function getPersistedInventory(characterId: string): Promise<InventoryDto> {
++  return prisma.$transaction(async (tx) => {
++    const inventory = await tx.inventory.findUnique({
++      where: { characterId },
++      include: { entries: { include: { item: { include: { template: true } } } } },
++    });
++    if (!inventory) {
++      return { capacity: 20, entries: [], equipment: {} } satisfies InventoryDto;
++    }
++    const equipmentRows = await tx.characterEquipment.findMany({
++      where: { characterId },
++      include: { item: { include: { template: true } } },
++    });
++    const equipment: Partial<Record<EquipmentSlot, ItemDto>> = {};
++    for (const row of equipmentRows) {
++      const template = toTemplate(row.item.template);
++      equipment[row.slot] = toItemDto(row.item, template, 1, null, row.slot);
++    }
++    const entries = inventory.entries.map((entry) =>
++      toItemDto(
++        entry.item,
++        toTemplate(entry.item.template),
++        entry.quantity,
++        entry.slotIndex,
++        null,
++      ),
++    );
++    return { capacity: inventory.capacity, entries, equipment };
++  });
++}
++
++export async function purchasePersistedItem(characterId: string, templateId: string, operationKey: string) {
++  const key = validateOperationKey(operationKey);
++  try {
++    return await prisma.$transaction(async (tx) => {
++      const existing = await tx.shopTransaction.findUnique({ where: { operationKey: key } });
++      if (existing) {
++        if (existing.characterId !== characterId) throw new AppError("Operation key belongs to another character.", "OPERATION_CONFLICT", 409);
++        if (existing.type !== "PURCHASE") throw new AppError("Operation key is already used for a sale.", "OPERATION_CONFLICT", 409);
++        const parameters = existing.parametersSnapshot as { templateId?: string } | null;
++        if (parameters?.templateId !== templateId)
++          throw new AppError("Operation key was used with different parameters.", "OPERATION_CONFLICT", 409);
++        const inventory = await findInventory(tx, characterId);
++        return await buildPersistedInventory(tx, inventory, characterId);
++      }
++
++      const character = await tx.character.findUnique({ where: { id: characterId } });
++      if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
++      const templateRow = await tx.itemTemplate.findFirst({
++        where: { active: true, OR: [{ id: templateId }, { slug: templateId }] },
++      });
++      if (!templateRow) throw new AppError("Item template is unavailable.", "ITEM_UNAVAILABLE", 404);
++      const template = toTemplate(templateRow);
++      const beforeGold = character.goldMinor;
++      if (character.goldMinor < template.baseBuyPrice) throw new AppError("Insufficient gold.", "INSUFFICIENT_GOLD", 402);
++
++      const inventory = await findInventory(tx, characterId);
++      let instanceId: string | null = null;
++      let itemSnapshot: object | null = null;
++      if (template.stackable) {
++        const stack = inventory.entries.find((entry) => {
++          if (entry.item.templateId !== template.id || entry.quantity >= template.maxStackSize) return false;
++          return stackPropertiesMatch(entry.item, {
++            rarity: "COMMON",
++            itemLevel: character.level,
++            generatedBaseStats: template.baseStats,
++            generatedAffixes: [],
++          });
++        });
++        if (stack) {
++          await tx.inventoryEntry.update({
++            where: { id: stack.id },
++            data: { quantity: stack.quantity + 1 },
++          });
++          instanceId = stack.itemInstanceId;
++          itemSnapshot = {
++            id: stack.itemInstanceId,
++            templateId: template.id,
++            rarity: stack.item.rarity,
++            itemLevel: stack.item.itemLevel,
++            generatedBaseStats: stack.item.generatedBaseStats,
++            generatedAffixes: stack.item.generatedAffixes,
++          };
++        }
++      }
++      if (!instanceId) {
++        if (inventory.entries.length >= inventory.capacity) {
++          throw new AppError("Inventory capacity exceeded.", "INVENTORY_FULL", 409);
++        }
++        const occupied = new Set(inventory.entries.map((entry) => entry.slotIndex));
++        let slotIndex = 0;
++        while (occupied.has(slotIndex)) slotIndex += 1;
++        const generated = generateItemInstance({
++          template,
++          rarity: "COMMON",
++          itemLevel: character.level,
++          seed: secureSeed(),
++        });
++        const created = await tx.itemInstance.create({
++          data: {
++            id: generated.id,
++            templateId: template.id,
++            rarity: generated.rarity,
++            itemLevel: generated.itemLevel,
++            generatedBaseStats: generated.generatedBaseStats,
++            generatedAffixes: generated.generatedAffixes,
++            generationSeed: generated.generationSeed,
++            generationMetadata: generated.generationMetadata,
++            ownerCharacterId: characterId,
++          },
++        });
++        await tx.inventoryEntry.create({
++          data: { inventoryId: inventory.id, itemInstanceId: created.id, quantity: 1, slotIndex },
++        });
++        instanceId = created.id;
++        itemSnapshot = {
++          id: created.id,
++          templateId: created.templateId,
++          rarity: created.rarity,
++          itemLevel: created.itemLevel,
++          generatedBaseStats: created.generatedBaseStats,
++          generatedAffixes: created.generatedAffixes,
++        };
++      }
++      await tx.character.update({
++        where: { id: characterId },
++        data: { goldMinor: character.goldMinor - template.baseBuyPrice },
++      });
++      await tx.shopTransaction.create({
++        data: {
++          characterId,
++          type: "PURCHASE",
++          operationKey: key,
++          itemTemplateId: template.id,
++          itemInstanceId: instanceId,
++          quantity: 1,
++          amount: template.baseBuyPrice,
++          currencyBefore: beforeGold,
++          currencyAfter: beforeGold - template.baseBuyPrice,
++          templateSnapshot: {
++            id: template.id,
++            slug: template.slug,
++            name: template.name,
++            category: template.category,
++            type: template.type,
++            requiredLevel: template.requiredLevel,
++          },
++          itemSnapshot: itemSnapshot ?? undefined,
++          parametersSnapshot: { templateId },
++        },
++      });
++      const refreshed = await findInventory(tx, characterId);
++      return await buildPersistedInventory(tx, refreshed, characterId);
++    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
++  } catch (error) {
++    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") {
++      const replay = await replayPurchaseOperation(characterId, templateId, key);
++      if (replay) return replay;
++      throw new AppError("The operation conflicted with another request. Retry safely.", "CONFLICT", 409);
++    }
++    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
++      if (isOperationKeyP2002(error)) {
++        const replay = await replayPurchaseOperation(characterId, templateId, key);
++        if (replay) return replay;
++        throw new AppError("Operation key conflicts with an existing operation.", "OPERATION_CONFLICT", 409);
++      }
++      throw new AppError("The item operation conflicted with existing state.", "DATABASE_CONFLICT", 409);
++    }
++    throw error;
++  }
++}
++
++export async function sellPersistedItem(characterId: string, itemInstanceId: string, operationKey: string) {
++  const key = validateOperationKey(operationKey);
++  try {
++    return await prisma.$transaction(async (tx) => {
++      const existing = await tx.shopTransaction.findUnique({ where: { operationKey: key } });
++      if (existing) {
++        if (existing.characterId !== characterId) throw new AppError("Operation key belongs to another character.", "OPERATION_CONFLICT", 409);
++        if (existing.type !== "SALE") throw new AppError("Operation key is already used for a purchase.", "OPERATION_CONFLICT", 409);
++        const parameters = existing.parametersSnapshot as { itemInstanceId?: string } | null;
++        if (parameters?.itemInstanceId !== itemInstanceId)
++          throw new AppError("Operation key was used with different parameters.", "OPERATION_CONFLICT", 409);
++        return await buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
++      }
++      const equipped = await tx.characterEquipment.findUnique({
++        where: { itemInstanceId },
++      });
++      if (equipped) {
++        if (equipped.characterId !== characterId)
++          throw new AppError("Item belongs to another character.", "FORBIDDEN", 403);
++        throw new AppError("Unequip the item before selling.", "ITEM_EQUIPPED", 409);
++      }
++      const entry = await tx.inventoryEntry.findFirst({
++        where: { itemInstanceId, inventory: { characterId } },
++        include: { item: { include: { template: true } } },
++      });
++      if (!entry) throw new AppError("Item is not owned or is equipped.", "ITEM_NOT_FOUND", 404);
++      const template = toTemplate(entry.item.template);
++      const character = await tx.character.findUnique({ where: { id: characterId }, select: { goldMinor: true } });
++      if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
++      const beforeGold = character.goldMinor;
++      if (character.goldMinor > 2147483647 - template.baseSellPrice)
++        throw new AppError("Gold balance limit exceeded.", "CURRENCY_LIMIT", 409);
++      const itemSnapshot = {
++        id: entry.item.id,
++        templateId: entry.item.templateId,
++        rarity: entry.item.rarity,
++        itemLevel: entry.item.itemLevel,
++        generatedBaseStats: entry.item.generatedBaseStats,
++        generatedAffixes: entry.item.generatedAffixes,
++        quantity: 1,
++      };
++
++      if (entry.quantity > 1) {
++        await tx.inventoryEntry.update({ where: { id: entry.id }, data: { quantity: entry.quantity - 1 } });
++      } else {
++        await tx.inventoryEntry.delete({ where: { id: entry.id } });
++        await tx.itemInstance.delete({ where: { id: itemInstanceId } });
++      }
++      await tx.character.update({
++        where: { id: characterId },
++        data: { goldMinor: { increment: template.baseSellPrice } },
++      });
++      await tx.shopTransaction.create({
++        data: {
++          characterId,
++          type: "SALE",
++          operationKey: key,
++          itemTemplateId: template.id,
++          itemInstanceId,
++          quantity: 1,
++          amount: template.baseSellPrice,
++          currencyBefore: beforeGold,
++          currencyAfter: beforeGold + template.baseSellPrice,
++          templateSnapshot: {
++            id: template.id,
++            slug: template.slug,
++            name: template.name,
++            category: template.category,
++            type: template.type,
++            requiredLevel: template.requiredLevel,
++          },
++          itemSnapshot,
++          parametersSnapshot: { itemInstanceId },
++        },
++      });
++      return await buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
++    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
++  } catch (error) {
++    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") {
++      const replay = await replaySaleOperation(characterId, itemInstanceId, key);
++      if (replay) return replay;
++      throw new AppError("The operation conflicted with another request. Retry safely.", "CONFLICT", 409);
++    }
++    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
++      if (isOperationKeyP2002(error)) {
++        const replay = await replaySaleOperation(characterId, itemInstanceId, key);
++        if (replay) return replay;
++        throw new AppError("Operation key conflicts with an existing operation.", "OPERATION_CONFLICT", 409);
++      }
++      throw new AppError("The item operation conflicted with existing state.", "DATABASE_CONFLICT", 409);
++    }
++    throw error;
++  }
++}
++
++export async function equipPersistedItem(characterId: string, itemInstanceId: string, requestedSlot?: EquipmentSlot) {
++  try {
++    return await prisma.$transaction(async (tx) => {
++    const alreadyEquipped = await tx.characterEquipment.findUnique({
++      where: { itemInstanceId },
++      include: { item: { include: { template: true } } },
++    });
++    if (alreadyEquipped) {
++      if (alreadyEquipped.characterId !== characterId)
++        throw new AppError("Item belongs to another character.", "FORBIDDEN", 403);
++      if (requestedSlot && requestedSlot !== alreadyEquipped.slot)
++        throw new AppError("Item is incompatible with that slot.", "INVALID_SLOT", 400);
++      return await buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
++    }
++    const entry = await tx.inventoryEntry.findFirst({
++      where: { itemInstanceId, inventory: { characterId } },
++      include: { item: { include: { template: true } } },
++    });
++    if (!entry) throw new AppError("Item is not in inventory.", "ITEM_NOT_FOUND", 404);
++    const character = await tx.character.findUnique({ where: { id: characterId } });
++    if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
++    const template = toTemplate(entry.item.template);
++    if (!template.equipmentSlot || template.behavior !== "EQUIPMENT") {
++      throw new AppError("Item is not equipment.", "INVALID_ITEM", 400);
++    }
++    const slot = requestedSlot ?? template.equipmentSlot;
++    if (slot !== template.equipmentSlot) throw new AppError("Item is incompatible with that slot.", "INVALID_SLOT", 400);
++    if (template.requiredLevel > character.level) throw new AppError("Character level is insufficient.", "LEVEL_REQUIRED", 400);
++    if (!equipmentSlots.includes(slot)) throw new AppError("Invalid equipment slot.", "INVALID_SLOT", 400);
++
++    if (slot === "OFF_HAND") {
++      const weapon = await tx.characterEquipment.findUnique({
++        where: { characterId_slot: { characterId, slot: "WEAPON" } },
++        include: { item: { include: { template: true } } },
++      });
++      if (weapon) {
++        const weaponTemplate = toTemplate(weapon.item.template);
++        if (weaponTemplate.category === "WEAPON" && weaponTemplate.handType === "TWO_HANDED") {
++          throw new AppError("Unequip the two-handed weapon before using an off-hand item.", "TWO_HANDED_CONFLICT", 409);
++        }
++      }
++    }
++
++    await tx.inventoryEntry.delete({ where: { id: entry.id } });
++
++    if (template.category === "WEAPON" && template.handType === "TWO_HANDED") {
++      const offHand = await tx.characterEquipment.findUnique({
++        where: { characterId_slot: { characterId, slot: "OFF_HAND" } },
++      });
++      if (offHand) {
++        await moveEquipmentToInventory(tx, characterId, offHand.itemInstanceId);
++      }
++    }
++
++    const existing = await tx.characterEquipment.findUnique({
++      where: { characterId_slot: { characterId, slot } },
++    });
++    if (existing) await moveEquipmentToInventory(tx, characterId, existing.itemInstanceId);
++
++    await tx.characterEquipment.upsert({
++      where: { itemInstanceId },
++      create: { characterId, slot, itemInstanceId },
++      update: { characterId, slot },
++    });
++    return await buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
++    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
++  } catch (error) {
++    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") {
++      throw new AppError("The operation conflicted with another request. Retry safely.", "CONFLICT", 409);
++    }
++    throw error;
++  }
++}
++
++async function moveEquipmentToInventory(tx: Prisma.TransactionClient, characterId: string, itemInstanceId: string) {
++  const inventory = await findInventory(tx, characterId);
++  const existingEntry = await tx.inventoryEntry.findFirst({ where: { itemInstanceId, inventory: { characterId } } });
++  if (existingEntry) return;
++  if (inventory.entries.length >= inventory.capacity) throw new AppError("Inventory capacity exceeded.", "INVENTORY_FULL", 409);
++  const occupied = new Set(inventory.entries.map((entry) => entry.slotIndex));
++  let slotIndex = 0;
++  while (occupied.has(slotIndex)) slotIndex += 1;
++  await tx.characterEquipment.deleteMany({ where: { characterId, itemInstanceId } });
++  await tx.inventoryEntry.create({
++    data: { inventoryId: inventory.id, itemInstanceId, quantity: 1, slotIndex },
++  });
++}
++
++export async function unequipPersistedItem(characterId: string, slot: EquipmentSlot) {
++  try {
++    return await prisma.$transaction(async (tx) => {
++    const equipped = await tx.characterEquipment.findUnique({
++      where: { characterId_slot: { characterId, slot } },
++    });
++    if (!equipped) throw new AppError("Equipment slot is empty.", "ITEM_NOT_FOUND", 404);
++    await moveEquipmentToInventory(tx, characterId, equipped.itemInstanceId);
++    return await buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
++    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
++  } catch (error) {
++    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") {
++      throw new AppError("The operation conflicted with another request. Retry safely.", "CONFLICT", 409);
++    }
++    throw error;
++  }
++}
++
++async function buildPersistedInventory(tx: Prisma.TransactionClient, inventory: Awaited<ReturnType<typeof findInventory>>, characterId: string) {
++  const equipmentRows = await tx.characterEquipment.findMany({
++    where: { characterId },
++    include: { item: { include: { template: true } } },
++  });
++  const equipment: Partial<Record<EquipmentSlot, ItemDto>> = {};
++  for (const row of equipmentRows) {
++    const template = toTemplate(row.item.template);
++    equipment[row.slot] = toItemDto(row.item, template, 1, null, row.slot);
++  }
++  const entries = inventory.entries.map((entry) =>
++    toItemDto(entry.item, toTemplate(entry.item.template), entry.quantity, entry.slotIndex, null),
++  );
++  return { capacity: inventory.capacity, entries, equipment } satisfies InventoryDto;
++}
+diff --git a/src/features/items/infrastructure/test-database-safety.test.ts b/src/features/items/infrastructure/test-database-safety.test.ts
+new file mode 100644
+index 0000000..15f8563
+--- /dev/null
++++ b/src/features/items/infrastructure/test-database-safety.test.ts
+@@ -0,0 +1,36 @@
++import { describe, expect, it } from "vitest";
++import { assertSafeIntegrationDatabaseEnvironment } from "./test-database-safety";
++
++describe("integration database safety", () => {
++  it("rejects production DATABASE_URL with test TEST_DATABASE_URL", () => {
++    expect(() => assertSafeIntegrationDatabaseEnvironment({
++      DATABASE_URL: "postgresql://localhost/othmar",
++      TEST_DATABASE_URL: "postgresql://localhost/othmar_test",
++    })).toThrow("DATABASE_URL must exactly equal TEST_DATABASE_URL");
++  });
++
++  it("allows identical test URLs with an original production URL", () => {
++    expect(assertSafeIntegrationDatabaseEnvironment({
++      DATABASE_URL: "postgresql://localhost/othmar_item_test",
++      TEST_DATABASE_URL: "postgresql://localhost/othmar_item_test",
++      OTHMAR_PRODUCTION_DATABASE_URL: "postgresql://localhost/othmar",
++    })).toBe("postgresql://localhost/othmar_item_test");
++  });
++
++  it("rejects missing DATABASE_URL or TEST_DATABASE_URL", () => {
++    expect(() => assertSafeIntegrationDatabaseEnvironment({
++      TEST_DATABASE_URL: "postgresql://localhost/othmar_test",
++    })).toThrow("DATABASE_URL is required");
++    expect(() => assertSafeIntegrationDatabaseEnvironment({
++      DATABASE_URL: "postgresql://localhost/othmar_test",
++    })).toThrow("TEST_DATABASE_URL is required");
++  });
++
++  it("rejects matching production and test URLs", () => {
++    expect(() => assertSafeIntegrationDatabaseEnvironment({
++      DATABASE_URL: "postgresql://localhost/othmar",
++      TEST_DATABASE_URL: "postgresql://localhost/othmar",
++      OTHMAR_PRODUCTION_DATABASE_URL: "postgresql://localhost/othmar",
++    })).toThrow("must differ");
++  });
++});
+diff --git a/src/features/items/infrastructure/test-database-safety.ts b/src/features/items/infrastructure/test-database-safety.ts
+new file mode 100644
+index 0000000..a0197c4
+--- /dev/null
++++ b/src/features/items/infrastructure/test-database-safety.ts
+@@ -0,0 +1,37 @@
++export type TestDatabaseEnvironment = {
++  DATABASE_URL?: string;
++  TEST_DATABASE_URL?: string;
++  OTHMAR_PRODUCTION_DATABASE_URL?: string;
++};
++
++export function assertSafeIntegrationDatabaseEnvironment(environment: TestDatabaseEnvironment) {
++  const testUrl = environment.TEST_DATABASE_URL;
++  const databaseUrl = environment.DATABASE_URL;
++
++  if (!testUrl) throw new Error("TEST_DATABASE_URL is required.");
++  if (!databaseUrl) throw new Error("DATABASE_URL is required during integration tests.");
++  if (databaseUrl !== testUrl) {
++    throw new Error("DATABASE_URL must exactly equal TEST_DATABASE_URL during integration tests.");
++  }
++  if (environment.OTHMAR_PRODUCTION_DATABASE_URL
++    && testUrl === environment.OTHMAR_PRODUCTION_DATABASE_URL) {
++    throw new Error("TEST_DATABASE_URL must differ from the original production database.");
++  }
++
++  let parsed: URL;
++  try {
++    parsed = new URL(testUrl);
++  } catch {
++    throw new Error("TEST_DATABASE_URL is invalid.");
++  }
++  if (parsed.protocol !== "postgresql:" && parsed.protocol !== "postgres:") {
++    throw new Error("TEST_DATABASE_URL must use a PostgreSQL protocol.");
++  }
++
++  const databaseName = decodeURIComponent(parsed.pathname.replace(/^\//, ""));
++  const strictTestName = /^[a-z0-9]+(?:[_-][a-z0-9]+)*(?:[_-](test|integration|isolated)|(?:test|integration|isolated)[_-][a-z0-9]+)$/i;
++  if (!strictTestName.test(databaseName)) {
++    throw new Error("TEST_DATABASE_URL must point to an isolated test database.");
++  }
++  return testUrl;
++}
+diff --git a/src/infrastructure/database/client.test.ts b/src/infrastructure/database/client.test.ts
+new file mode 100644
+index 0000000..e3dcc59
+--- /dev/null
++++ b/src/infrastructure/database/client.test.ts
+@@ -0,0 +1,17 @@
++import { describe, expect, it } from "vitest";
++import { getPrismaDatasourceUrl } from "./client";
++
++describe("Prisma production datasource", () => {
++  it("uses DATABASE_URL and ignores TEST_DATABASE_URL", () => {
++    expect(getPrismaDatasourceUrl({
++      DATABASE_URL: "postgresql://prod.example/othmar",
++      TEST_DATABASE_URL: "postgresql://localhost/othmar_test",
++    })).toBe("postgresql://prod.example/othmar");
++  });
++
++  it("does not derive a production datasource from TEST_DATABASE_URL", () => {
++    expect(getPrismaDatasourceUrl({
++      TEST_DATABASE_URL: "postgresql://localhost/othmar_test",
++    })).toBeUndefined();
++  });
++});
+diff --git a/src/infrastructure/database/client.ts b/src/infrastructure/database/client.ts
+index 40c2472..27bd1de 100644
+--- a/src/infrastructure/database/client.ts
++++ b/src/infrastructure/database/client.ts
+@@ -2,10 +2,15 @@ import { PrismaClient } from "@prisma/client";
+ 
+ const globalForPrisma = globalThis as unknown as { prisma?: PrismaClient };
+ 
++export function getPrismaDatasourceUrl(environment: Record<string, string | undefined> = process.env) {
++  return environment.DATABASE_URL;
++}
++
+ export const prisma =
+   globalForPrisma.prisma ??
+   new PrismaClient({
+     log: process.env.NODE_ENV === "development" ? ["error", "warn"] : ["error"],
++    datasourceUrl: getPrismaDatasourceUrl(),
+   });
+ 
+ if (process.env.NODE_ENV !== "production") {

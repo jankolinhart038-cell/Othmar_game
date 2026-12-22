@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { InventoryDto, ItemDto } from "@/features/items/contracts/item";
 
 export default function InventoryPage() {
@@ -8,6 +8,7 @@ export default function InventoryPage() {
   const [selected, setSelected] = useState<ItemDto | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const saleOperationIds = useRef(new Map<string, string>());
 
   async function load() {
     try {
@@ -40,15 +41,37 @@ export default function InventoryPage() {
 
   async function sell(item: ItemDto) {
     setError("");
-    const response = await fetch("/api/items/sell", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ itemInstanceId: item.id }),
-    });
-    const body = await response.json();
-    if (response.ok) {
-      setInventory(body.inventory);
-      setSelected(null);
-    } else setError(body.message ?? "Sale failed.");
+    const storageKey = `othmar.pending.sale.${item.id}`;
+    let operationId = saleOperationIds.current.get(item.id);
+    if (!operationId) {
+      try { operationId = window.sessionStorage.getItem(storageKey) ?? undefined; } catch {}
+    }
+    if (!operationId) {
+      operationId = crypto.randomUUID();
+      saleOperationIds.current.set(item.id, operationId);
+      try { window.sessionStorage.setItem(storageKey, operationId); } catch {}
+    }
+    try {
+      const response = await fetch("/api/items/sell", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ itemInstanceId: item.id, operationId }),
+      });
+      const body = await response.json();
+      if (response.ok) {
+        saleOperationIds.current.delete(item.id);
+        try { window.sessionStorage.removeItem(storageKey); } catch {}
+        setInventory(body.inventory);
+        setSelected(null);
+      } else {
+        if (response.status === 400 || response.status === 409 || response.status === 404) {
+          saleOperationIds.current.delete(item.id);
+          try { window.sessionStorage.removeItem(storageKey); } catch {}
+        }
+        setError(body.message ?? "Sale failed.");
+      }
+    } catch {
+      setError("Sale result is uncertain. Retrying will reuse the pending operation.");
+    }
   }
 
   return (

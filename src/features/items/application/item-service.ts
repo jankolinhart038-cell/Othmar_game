@@ -12,10 +12,29 @@ import {
 } from "../infrastructure/demo-item-store";
 import { setDemoCharacter } from "@/features/characters/infrastructure/demo-character-store";
 import type { EquipmentSlot } from "../domain/types";
+import {
+  equipPersistedItem,
+  getPersistedInventory,
+  getPersistedShop,
+  purchasePersistedItem,
+  sellPersistedItem,
+  unequipPersistedItem,
+} from "../infrastructure/prisma-item-repository";
 
-const shopSchema = z.object({ templateId: z.string().min(1).max(80) });
+const shopSchema = z.object({ templateId: z.string().min(1).max(80), operationId: z.string().min(1).max(128) });
 const equipSchema = z.object({ itemInstanceId: z.string().min(1), slot: z.enum(["HELMET","CHEST","WEAPON","OFF_HAND","PANTS","GLOVES","BOOTS","SPECIAL_1","SPECIAL_2","SPECIAL_3"]).optional() });
-const sellSchema = z.object({ itemInstanceId: z.string().min(1) });
+const sellSchema = z.object({ itemInstanceId: z.string().min(1), operationId: z.string().min(1).max(128) });
+
+export function usesDemoItems() {
+  return process.env.NODE_ENV !== "production"
+    && (process.env.AUTH_MODE === "memory" || !process.env.DATABASE_URL);
+}
+
+function requirePersistentDatabase() {
+  if (process.env.NODE_ENV === "production" && !process.env.DATABASE_URL) {
+    throw new AppError("Database persistence is required.", "DATABASE_UNAVAILABLE", 503);
+  }
+}
 
 async function requireCharacter() {
   const session = await getSession();
@@ -26,12 +45,16 @@ async function requireCharacter() {
 }
 
 export async function getInventory() {
+  requirePersistentDatabase();
   const { character } = await requireCharacter();
+  if (!usesDemoItems()) return getPersistedInventory(character.id);
   return getDemoInventory(character.id);
 }
 
 export async function getShop() {
+  requirePersistentDatabase();
   await requireCharacter();
+  if (!usesDemoItems()) return getPersistedShop();
   return DEMO_TEMPLATES.map((template) => ({
     id: template.id,
     name: template.name,
@@ -44,8 +67,10 @@ export async function getShop() {
 }
 
 export async function buyItem(input: unknown) {
-  const { templateId } = shopSchema.parse(input);
+  const { templateId, operationId } = shopSchema.parse(input);
+  requirePersistentDatabase();
   const { session, character } = await requireCharacter();
+  if (!usesDemoItems()) return purchasePersistedItem(character.id, templateId, operationId);
   const template = getDemoTemplate(templateId);
   if (!template?.active) throw new AppError("Item template is unavailable.", "ITEM_UNAVAILABLE", 404);
   if (character.goldMinor < template.baseBuyPrice) throw new AppError("Insufficient gold.", "INSUFFICIENT_GOLD", 402);
@@ -64,8 +89,10 @@ export async function buyItem(input: unknown) {
 }
 
 export async function sellItem(input: unknown) {
-  const { itemInstanceId } = sellSchema.parse(input);
+  const { itemInstanceId, operationId } = sellSchema.parse(input);
+  requirePersistentDatabase();
   const { session, character } = await requireCharacter();
+  if (!usesDemoItems()) return sellPersistedItem(character.id, itemInstanceId, operationId);
   const inventory = getDemoInventory(character.id);
   const item = inventory.entries.find((entry) => entry.id === itemInstanceId);
   if (!item) throw new AppError("Item is not owned or is equipped.", "ITEM_NOT_FOUND", 404);
@@ -81,7 +108,9 @@ export async function sellItem(input: unknown) {
 
 export async function equipItem(input: unknown) {
   const { itemInstanceId, slot } = equipSchema.parse(input);
+  requirePersistentDatabase();
   const { character } = await requireCharacter();
+  if (!usesDemoItems()) return equipPersistedItem(character.id, itemInstanceId, slot as EquipmentSlot | undefined);
   const inventory = getDemoInventory(character.id);
   const item = inventory.entries.find((entry) => entry.id === itemInstanceId);
   if (!item) throw new AppError("Item is not in inventory.", "ITEM_NOT_FOUND", 404);
@@ -95,7 +124,9 @@ export async function unequipItem(input: unknown) {
   const { slot } = z.object({
     slot: z.enum(["HELMET","CHEST","WEAPON","OFF_HAND","PANTS","GLOVES","BOOTS","SPECIAL_1","SPECIAL_2","SPECIAL_3"]),
   }).parse(input);
+  requirePersistentDatabase();
   const { character } = await requireCharacter();
+  if (!usesDemoItems()) return unequipPersistedItem(character.id, slot as EquipmentSlot);
   unequipDemoItem(character.id, slot as EquipmentSlot);
   return getDemoInventory(character.id);
 }

@@ -60,7 +60,7 @@ ALTER TABLE "Inventory" ADD CONSTRAINT "Inventory_characterId_fkey"
 FOREIGN KEY ("characterId") REFERENCES "Character"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 CREATE TABLE "InventoryEntry" (
- "id" TEXT NOT NOT NULL,
+ "id" TEXT NOT NULL,
  "inventoryId" TEXT NOT NULL,
  "itemInstanceId" TEXT NOT NULL,
  "quantity" INTEGER NOT NULL DEFAULT 1,

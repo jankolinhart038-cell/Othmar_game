@@ -1,13 +1,18 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 
 type ShopItem = { id: string; name: string; description: string; category: string; type: string; baseBuyPrice: number; baseSellPrice: number };
 
 export default function ShopPage() {
+  const router = useRouter();
   const [shop, setShop] = useState<ShopItem[]>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [success, setSuccess] = useState("");
+  const [pendingTemplateId, setPendingTemplateId] = useState("");
+  const operationIds = useRef(new Map<string, string>());
 
   useEffect(() => {
     const timer = window.setTimeout(async () => {
@@ -26,19 +31,49 @@ export default function ShopPage() {
   }, []);
 
   async function buy(templateId: string) {
+    if (pendingTemplateId) return;
+    setPendingTemplateId(templateId);
     setError("");
-    const response = await fetch("/api/items/shop", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ templateId }),
-    });
-    const body = await response.json();
-    if (!response.ok) setError(body.message ?? "Purchase failed.");
+    setSuccess("");
+    const storageKey = `othmar.pending.purchase.${templateId}`;
+    let operationId = operationIds.current.get(templateId);
+    if (!operationId) {
+      try { operationId = window.sessionStorage.getItem(storageKey) ?? undefined; } catch {}
+    }
+    if (!operationId) {
+      operationId = crypto.randomUUID();
+      operationIds.current.set(templateId, operationId);
+      try { window.sessionStorage.setItem(storageKey, operationId); } catch {}
+    }
+    try {
+      const response = await fetch("/api/items/shop", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ templateId, operationId }),
+      });
+      const body = await response.json();
+      if (response.ok) {
+        operationIds.current.delete(templateId);
+        try { window.sessionStorage.removeItem(storageKey); } catch {}
+        setSuccess("Purchase confirmed.");
+        router.refresh();
+      } else {
+        if (response.status === 400 || response.status === 409 || response.status === 402 || response.status === 404) {
+          operationIds.current.delete(templateId);
+          try { window.sessionStorage.removeItem(storageKey); } catch {}
+        }
+        setError(body.message ?? "Purchase failed.");
+      }
+    } catch {
+      setError("Purchase result is uncertain. Retrying will reuse the pending operation.");
+    }
+    setPendingTemplateId("");
   }
 
   return (
     <>
       <h1>NPC Shop</h1>
       {loading && <p>Loading shop...</p>}
+      {success && <p role="status">{success}</p>}
       <div className="shop-grid">
         {shop.map((item) => (
           <article className="panel shop-item" key={item.id}>
@@ -46,7 +81,9 @@ export default function ShopPage() {
             <h2>{item.name}</h2>
             <p>{item.description}</p>
             <p>Buy {item.baseBuyPrice} · Sell {item.baseSellPrice}</p>
-            <button className="button-primary" type="button" onClick={() => buy(item.id)}>Buy</button>
+            <button className="button-primary" type="button" disabled={pendingTemplateId === item.id} onClick={() => buy(item.id)}>
+              {pendingTemplateId === item.id ? "Purchasing..." : "Buy"}
+            </button>
           </article>
         ))}
       </div>

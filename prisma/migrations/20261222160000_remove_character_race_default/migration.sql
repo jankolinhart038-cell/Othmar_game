@@ -1,0 +1,1 @@
+ALTER TABLE "Character" ALTER COLUMN "race" DROP DEFAULT;

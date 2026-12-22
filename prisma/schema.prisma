@@ -42,31 +42,39 @@ model Character {
   events                 CharacterEvent[]
   inventory              Inventory?
   equipment              CharacterEquipment[]
+  shopTransactions       ShopTransaction[]
+  itemInstances          ItemInstance[]
 
   @@index([userId])
 }
 
 model ItemTemplate {
-  id             String         @id @default(cuid())
-  slug           String         @unique
-  name           String
-  description    String
-  category       ItemCategory
-  type           String
-  behavior       ItemBehavior
-  equipmentSlot  EquipmentSlot?
-  handType       HandType?
-  stackable      Boolean        @default(false)
-  maxStackSize   Int            @default(1)
-  requiredLevel  Int            @default(1)
-  baseStats      Json
-  allowedAffixes Json
-  baseBuyPrice   Int
-  baseSellPrice  Int
-  active         Boolean        @default(true)
-  createdAt      DateTime       @default(now())
-  updatedAt      DateTime       @updatedAt
-  instances      ItemInstance[]
+  id               String            @id @default(cuid())
+  slug             String            @unique
+  name             String
+  description      String
+  category         ItemCategory
+  type             String
+  behavior         ItemBehavior
+  equipmentSlot    EquipmentSlot?
+  handType         HandType?
+  stackable        Boolean           @default(false)
+  maxStackSize     Int               @default(1)
+  requiredLevel    Int               @default(1)
+  baseStats        Json
+  allowedAffixes   Json
+  damageType       String?
+  primaryAttribute String?
+  minDamage        Int?
+  maxDamage        Int?
+  healingEffect    Int?
+  baseBuyPrice     Int
+  baseSellPrice    Int
+  active           Boolean           @default(true)
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  instances        ItemInstance[]
+  shopTransactions ShopTransaction[]
 
   @@index([category, active])
   @@index([equipmentSlot])
@@ -81,13 +89,16 @@ model ItemInstance {
   generatedAffixes   Json
   generationSeed     String
   generationMetadata Json
+  ownerCharacterId   String?
   createdAt          DateTime            @default(now())
   template           ItemTemplate        @relation(fields: [templateId], references: [id], onDelete: Restrict)
+  owner              Character?          @relation(fields: [ownerCharacterId], references: [id], onDelete: SetNull)
   inventoryEntries   InventoryEntry[]
   equipment          CharacterEquipment?
 
   @@index([templateId, rarity])
   @@index([itemLevel])
+  @@index([ownerCharacterId])
 }
 
 model Inventory {
@@ -110,7 +121,7 @@ model InventoryEntry {
   item           ItemInstance @relation(fields: [itemInstanceId], references: [id], onDelete: Restrict)
 
   @@unique([inventoryId, slotIndex])
-  @@unique([inventoryId, itemInstanceId])
+  @@unique([itemInstanceId])
   @@index([itemInstanceId])
 }
 
@@ -124,6 +135,28 @@ model CharacterEquipment {
 
   @@unique([characterId, slot])
   @@index([characterId])
+}
+
+model ShopTransaction {
+  id                 String              @id @default(cuid())
+  characterId        String
+  type               ShopTransactionType
+  operationKey       String              @unique
+  itemTemplateId     String?
+  itemInstanceId     String?
+  quantity           Int                 @default(1)
+  amount             Int
+  currencyBefore     Int?
+  currencyAfter      Int?
+  templateSnapshot   Json
+  itemSnapshot       Json?
+  parametersSnapshot Json
+  createdAt          DateTime            @default(now())
+  character          Character           @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  itemTemplate       ItemTemplate?       @relation(fields: [itemTemplateId], references: [id], onDelete: SetNull)
+
+  @@index([characterId, createdAt])
+  @@index([itemTemplateId])
 }
 
 model CombatRecord {
@@ -402,6 +435,11 @@ enum EquipmentSlot {
 enum HandType {
   ONE_HANDED
   TWO_HANDED
+}
+
+enum ShopTransactionType {
+  PURCHASE
+  SALE
 }
 
 enum ItemRarity {

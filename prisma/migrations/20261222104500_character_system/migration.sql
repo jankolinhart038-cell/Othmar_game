@@ -11,7 +11,6 @@ ALTER TABLE "Character" ADD COLUMN "luck" INTEGER NOT NULL DEFAULT 10;
 ALTER TABLE "Character" ADD COLUMN "unspentAttributePoints" INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE "Character" ADD COLUMN "ashSeals" INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE "Character" DROP COLUMN "health";
-ALTER TABLE "Character" RENAME COLUMN "goldMinor" TO "goldMinor";
 DROP INDEX "Character_userId_name_key";
 CREATE UNIQUE INDEX "Character_userId_key" ON "Character"("userId");
 CREATE UNIQUE INDEX "Character_name_key" ON "Character"("name");
