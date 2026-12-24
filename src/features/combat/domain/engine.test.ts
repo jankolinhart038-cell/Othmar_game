@@ -54,4 +54,25 @@ describe("combat engine", () => {
     expect(result.combatLog.length).toBeGreaterThan(0);
     expect(result.combatLog.at(-1)?.defenderRemainingHp).toBe(0);
   });
+
+  it("preserves a persisted starting HP only when requested", () => {
+    const attacker = { ...fighter("player", 100), remainingHp: 35 };
+    const defender = fighter("enemy", 100);
+    const expeditionCombat = runCombat({
+      combatType: "PVE",
+      seed: "persisted-hp",
+      attacker,
+      defender,
+      preserveRemainingHp: true,
+    });
+    const regularCombat = runCombat({
+      combatType: "PVE",
+      seed: "regular-hp",
+      attacker,
+      defender,
+    });
+
+    expect(expeditionCombat.initialCombatantSnapshots[0].remainingHp).toBe(35);
+    expect(regularCombat.initialCombatantSnapshots[0].remainingHp).toBe(100);
+  });
 });

@@ -1,20 +1,34 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import type { CharacterDto } from "@/features/characters/contracts/character";
 import type { InventoryDto } from "@/features/items/contracts/item";
-import { EQUIPMENT_SLOTS } from "@/features/items/domain/equipment";
+import type { EquipmentSlot } from "@/features/items/domain/types";
+import { CharacterEquipmentLayout } from "@/components/characters/character-equipment-layout";
 
 export default function EquipmentPage() {
   const [inventory, setInventory] = useState<InventoryDto | null>(null);
+  const [character, setCharacter] = useState<CharacterDto | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
 
   async function load() {
     try {
-      const response = await fetch("/api/items/inventory", { cache: "no-store" });
-      const body = await response.json();
-      if (response.ok) setInventory(body.inventory);
-      else setError(body.message ?? "Equipment could not be loaded.");
+      const [inventoryResponse, characterResponse] = await Promise.all([
+        fetch("/api/items/inventory", { cache: "no-store" }),
+        fetch("/api/characters", { cache: "no-store" }),
+      ]);
+      const [inventoryBody, characterBody] = await Promise.all([
+        inventoryResponse.json(),
+        characterResponse.json(),
+      ]);
+      if (!inventoryResponse.ok) setError(inventoryBody.message ?? "Equipment could not be loaded.");
+      else if (!characterResponse.ok || !characterBody.character) {
+        setError(characterBody.message ?? "Character could not be loaded.");
+      } else {
+        setInventory(inventoryBody.inventory);
+        setCharacter(characterBody.character);
+      }
     } catch {
       setError("Could not connect to the equipment service.");
     } finally {
@@ -27,7 +41,7 @@ export default function EquipmentPage() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  async function unequip(slot: string) {
+  async function unequip(slot: EquipmentSlot) {
     setError("");
     const response = await fetch("/api/items/unequip", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -43,23 +57,9 @@ export default function EquipmentPage() {
       <h1>Equipment</h1>
       {loading && <p>Loading equipment...</p>}
       {!loading && error && <p className="form-error" role="alert">{error}</p>}
-      {inventory && <div className="equipment-grid">
-        {EQUIPMENT_SLOTS.map((slot) => {
-          const item = inventory?.equipment[slot];
-          return (
-            <section className="equipment-slot panel" key={slot}>
-              <h2>{slot.replaceAll("_", " ")}</h2>
-              {item ? (
-                <>
-                  <strong className={`rarity-${item.rarity.toLowerCase()}`}>{item.name}</strong>
-                  <p>Level {item.itemLevel} · {item.rarity}</p>
-                  <button className="button-secondary" type="button" onClick={() => unequip(slot)}>Unequip</button>
-                </>
-              ) : <p className="empty-slot">EMPTY</p>}
-            </section>
-          );
-        })}
-      </div>}
+      {inventory && character && (
+        <CharacterEquipmentLayout character={character} inventory={inventory} onUnequip={unequip} />
+      )}
     </>
   );
 }

@@ -1,7 +1,9 @@
 import { NextResponse, connection } from "next/server";
 import { ZodError } from "zod";
 import {
+  acceptQuestActivity,
   cancelQueuedActivity,
+  claimQuestActivity,
   getActivityReport,
   getAvailableActivities,
   getLocations,
@@ -55,6 +57,12 @@ export async function POST(request: Request) {
     }
     if (body.action === "claim") {
       return NextResponse.json({ reward: await claimStoredActivityRewards(body.activityId!) });
+    }
+    if (body.action === "acceptQuest") {
+      return NextResponse.json({ quests: await acceptQuestActivity(body) });
+    }
+    if (body.action === "claimQuest") {
+      return NextResponse.json({ reward: await claimQuestActivity(body) });
     }
     return NextResponse.json({ message: "Unknown activity action." }, { status: 400 });
   } catch (error) {

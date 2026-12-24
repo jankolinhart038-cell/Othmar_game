@@ -7,10 +7,12 @@ export const DEMO_QUESTS: QuestTemplate[] = [
     name: "Investigate the Ruins",
     description: "Enter the eastern ruins and confront the ashbound presence.",
     prerequisiteIds: [],
+    requiredLevel: 1,
+    objectives: [],
     enemyTemplateId: "corrupted-wolf",
     encounterLevel: 3,
     durationSeconds: 60,
-    rewards: { xp: 120, gold: 80 },
+    rewards: { xp: 120, gold: 80, items: [] },
   },
   {
     id: "travel-mirewatch",
@@ -18,10 +20,12 @@ export const DEMO_QUESTS: QuestTemplate[] = [
     name: "Travel to Mirewatch",
     description: "Secure the road and complete the crossing to Mirewatch.",
     prerequisiteIds: ["investigate-ruins"],
+    requiredLevel: 5,
+    objectives: [],
     enemyTemplateId: "alpha-wolf",
     encounterLevel: 8,
     durationSeconds: 90,
-    rewards: { xp: 260, gold: 180 },
+    rewards: { xp: 260, gold: 180, items: [] },
   },
 ];
 
@@ -39,8 +43,8 @@ export const DEMO_EXPEDITIONS: ExpeditionTemplate[] = [
     allowedRanks: ["NORMAL", "ELITE"],
     rankWeights: { NORMAL: 0.8, ELITE: 0.2 },
     enemyLevelOffset: 2,
-    rewards: { xpPerEnemy: 40, goldPerEnemy: 30 },
-    completionBonus: { xp: 100, gold: 80 },
+    rewards: { xpPerEnemy: 40, goldPerEnemy: 30, itemDrops: [] },
+    completionBonus: { xp: 100, gold: 80, items: [] },
   },
 ];
 

@@ -19,10 +19,12 @@ export type QuestTemplate = {
   name: string;
   description: string;
   prerequisiteIds: string[];
+  requiredLevel: number;
+  objectives: QuestObjective[];
   enemyTemplateId: string;
   encounterLevel: number;
   durationSeconds: number;
-  rewards: { xp: number; gold: number };
+  rewards: QuestRewards;
 };
 
 export type ExpeditionTemplate = {
@@ -38,8 +40,8 @@ export type ExpeditionTemplate = {
   allowedRanks: ("NORMAL" | "ELITE")[];
   rankWeights: Record<"NORMAL" | "ELITE", number>;
   enemyLevelOffset: number;
-  rewards: { xpPerEnemy: number; goldPerEnemy: number };
-  completionBonus: { xp: number; gold: number };
+  rewards: ExpeditionRewards;
+  completionBonus: QuestRewards;
 };
 
 export type ActivityReport = {
@@ -54,4 +56,38 @@ export type ActivityReport = {
   combatResults: unknown[];
   storedItemRewards: unknown[];
   reason: string | null;
+};
+
+export type QuestObjectiveType =
+  | "EXPEDITIONS_COMPLETED"
+  | "ENEMY_DEFEATED"
+  | "ITEM_ACQUIRED";
+
+export type QuestObjective = {
+  type: QuestObjectiveType;
+  targetId?: string;
+  targetCount: number;
+  label: string;
+};
+
+export type QuestRewardItem = {
+  templateId: string;
+  rarity: "COMMON" | "UNCOMMON" | "RARE" | "EPIC" | "LEGENDARY";
+  quantity: number;
+};
+
+export type QuestRewards = {
+  xp: number;
+  gold: number;
+  items: QuestRewardItem[];
+};
+
+export type ExpeditionItemDrop = QuestRewardItem & {
+  chance: number;
+};
+
+export type ExpeditionRewards = {
+  xpPerEnemy: number;
+  goldPerEnemy: number;
+  itemDrops: ExpeditionItemDrop[];
 };

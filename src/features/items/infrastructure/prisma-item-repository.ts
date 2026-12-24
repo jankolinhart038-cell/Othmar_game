@@ -5,6 +5,8 @@ import { generateItemInstance } from "../domain/generator";
 import { secureSeed } from "../domain/rng";
 import type { EquipmentSlot, ItemRarity, ItemTemplate } from "../domain/types";
 import type { InventoryDto, ItemDto } from "../contracts/item";
+import { toItemTemplate } from "./prisma-item-mapping";
+import { recordQuestEvent } from "@/features/activities/application/quest-service";
 
 const equipmentSlots: EquipmentSlot[] = [
   "HELMET", "CHEST", "WEAPON", "OFF_HAND", "PANTS", "GLOVES", "BOOTS",
@@ -76,58 +78,8 @@ async function buildPersistedInventoryFromGlobal(characterId: string) {
   });
 }
 
-function toTemplate(row: {
-  id: string;
-  slug: string;
-  name: string;
-  description: string;
-  category: "WEAPON" | "OFF_HAND" | "ARMOR" | "SPECIAL" | "CONSUMABLE";
-  type: string;
-  behavior: "EQUIPMENT" | "CONSUMABLE";
-  equipmentSlot: EquipmentSlot | null;
-  handType: "ONE_HANDED" | "TWO_HANDED" | null;
-  stackable: boolean;
-  maxStackSize: number;
-  requiredLevel: number;
-  baseStats: unknown;
-  allowedAffixes: unknown;
-  damageType: string | null;
-  primaryAttribute: string | null;
-  minDamage: number | null;
-  maxDamage: number | null;
-  healingEffect: number | null;
-  baseBuyPrice: number;
-  baseSellPrice: number;
-  active: boolean;
-}): ItemTemplate {
-  return {
-    id: row.id,
-    slug: row.slug,
-    name: row.name,
-    description: row.description,
-    category: row.category,
-    type: row.type,
-    behavior: row.behavior,
-    equipmentSlot: row.equipmentSlot,
-    handType: row.handType,
-    stackable: row.stackable,
-    maxStackSize: row.maxStackSize,
-    requiredLevel: row.requiredLevel,
-    baseStats: row.baseStats as Record<string, number>,
-    allowedAffixes: row.allowedAffixes as ItemTemplate["allowedAffixes"],
-    baseBuyPrice: row.baseBuyPrice,
-    baseSellPrice: row.baseSellPrice,
-    active: row.active,
-    damageType: row.damageType as "PHYSICAL" | "MAGICAL" | undefined,
-    primaryAttribute: row.primaryAttribute as "strength" | "agility" | "intelligence" | undefined,
-    minDamage: row.minDamage ?? undefined,
-    maxDamage: row.maxDamage ?? undefined,
-    healingEffect: row.healingEffect ?? undefined,
-  };
-}
-
 function toItemDto(
-  instance: { id: string; rarity: ItemRarity; itemLevel: number; generatedBaseStats: unknown; generatedAffixes: unknown; template: Parameters<typeof toTemplate>[0] },
+  instance: { id: string; rarity: ItemRarity; itemLevel: number; generatedBaseStats: unknown; generatedAffixes: unknown; template: Parameters<typeof toItemTemplate>[0] },
   template: ItemTemplate,
   quantity: number,
   slotIndex: number | null,
@@ -172,7 +124,7 @@ async function findInventory(tx: Prisma.TransactionClient, characterId: string) 
 export async function getPersistedShop() {
   const templates = await prisma.itemTemplate.findMany({ where: { active: true }, orderBy: { name: "asc" } });
   return templates.map((row) => {
-    const template = toTemplate(row);
+    const template = toItemTemplate(row);
     return {
       id: template.id,
       name: template.name,
@@ -200,13 +152,13 @@ export async function getPersistedInventory(characterId: string): Promise<Invent
     });
     const equipment: Partial<Record<EquipmentSlot, ItemDto>> = {};
     for (const row of equipmentRows) {
-      const template = toTemplate(row.item.template);
+      const template = toItemTemplate(row.item.template);
       equipment[row.slot] = toItemDto(row.item, template, 1, null, row.slot);
     }
     const entries = inventory.entries.map((entry) =>
       toItemDto(
         entry.item,
-        toTemplate(entry.item.template),
+        toItemTemplate(entry.item.template),
         entry.quantity,
         entry.slotIndex,
         null,
@@ -237,7 +189,7 @@ export async function purchasePersistedItem(characterId: string, templateId: str
         where: { active: true, OR: [{ id: templateId }, { slug: templateId }] },
       });
       if (!templateRow) throw new AppError("Item template is unavailable.", "ITEM_UNAVAILABLE", 404);
-      const template = toTemplate(templateRow);
+      const template = toItemTemplate(templateRow);
       const beforeGold = character.goldMinor;
       if (character.goldMinor < template.baseBuyPrice) throw new AppError("Insufficient gold.", "INSUFFICIENT_GOLD", 402);
 
@@ -336,6 +288,12 @@ export async function purchasePersistedItem(characterId: string, templateId: str
           parametersSnapshot: { templateId },
         },
       });
+      await recordQuestEvent(tx, {
+        characterId,
+        sourceKey: `shop-purchase:${key}`,
+        eventType: "item.acquired",
+        targetId: template.id,
+      });
       const refreshed = await findInventory(tx, characterId);
       return await buildPersistedInventory(tx, refreshed, characterId);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
@@ -383,7 +341,7 @@ export async function sellPersistedItem(characterId: string, itemInstanceId: str
         include: { item: { include: { template: true } } },
       });
       if (!entry) throw new AppError("Item is not owned or is equipped.", "ITEM_NOT_FOUND", 404);
-      const template = toTemplate(entry.item.template);
+      const template = toItemTemplate(entry.item.template);
       const character = await tx.character.findUnique({ where: { id: characterId }, select: { goldMinor: true } });
       if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
       const beforeGold = character.goldMinor;
@@ -473,7 +431,7 @@ export async function equipPersistedItem(characterId: string, itemInstanceId: st
     if (!entry) throw new AppError("Item is not in inventory.", "ITEM_NOT_FOUND", 404);
     const character = await tx.character.findUnique({ where: { id: characterId } });
     if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
-    const template = toTemplate(entry.item.template);
+    const template = toItemTemplate(entry.item.template);
     if (!template.equipmentSlot || template.behavior !== "EQUIPMENT") {
       throw new AppError("Item is not equipment.", "INVALID_ITEM", 400);
     }
@@ -488,7 +446,7 @@ export async function equipPersistedItem(characterId: string, itemInstanceId: st
         include: { item: { include: { template: true } } },
       });
       if (weapon) {
-        const weaponTemplate = toTemplate(weapon.item.template);
+        const weaponTemplate = toItemTemplate(weapon.item.template);
         if (weaponTemplate.category === "WEAPON" && weaponTemplate.handType === "TWO_HANDED") {
           throw new AppError("Unequip the two-handed weapon before using an off-hand item.", "TWO_HANDED_CONFLICT", 409);
         }
@@ -565,11 +523,11 @@ async function buildPersistedInventory(tx: Prisma.TransactionClient, inventory: 
   });
   const equipment: Partial<Record<EquipmentSlot, ItemDto>> = {};
   for (const row of equipmentRows) {
-    const template = toTemplate(row.item.template);
+    const template = toItemTemplate(row.item.template);
     equipment[row.slot] = toItemDto(row.item, template, 1, null, row.slot);
   }
   const entries = inventory.entries.map((entry) =>
-    toItemDto(entry.item, toTemplate(entry.item.template), entry.quantity, entry.slotIndex, null),
+    toItemDto(entry.item, toItemTemplate(entry.item.template), entry.quantity, entry.slotIndex, null),
   );
   return { capacity: inventory.capacity, entries, equipment } satisfies InventoryDto;
 }

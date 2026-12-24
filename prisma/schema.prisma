@@ -26,6 +26,7 @@ model Character {
   userId                 String               @unique
   name                   String               @unique
   race                   Race
+  appearance             Json?
   level                  Int                  @default(1)
   xp                     Int                  @default(0)
   strength               Int                  @default(10)
@@ -40,6 +41,13 @@ model Character {
   updatedAt              DateTime             @updatedAt
   user                   User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   events                 CharacterEvent[]
+  questEvents            QuestEvent[]
+  questProgresses        QuestProgress[]
+  questAttempts          QuestAttempt[]
+  expeditions            ExpeditionInstance[]
+  activityQueueEntries   ActivityQueueEntry[]
+  activityRewardStorages ActivityRewardStorage[]
+  activityRewards        ActivityReward[]
   inventory              Inventory?
   equipment              CharacterEquipment[]
   shopTransactions       ShopTransaction[]
@@ -95,6 +103,7 @@ model ItemInstance {
   owner              Character?          @relation(fields: [ownerCharacterId], references: [id], onDelete: SetNull)
   inventoryEntries   InventoryEntry[]
   equipment          CharacterEquipment?
+  activityReward     ActivityReward?
 
   @@index([templateId, rarity])
   @@index([itemLevel])
@@ -249,6 +258,8 @@ model QuestTemplate {
   enemyTemplateId String
   encounterLevel  Int
   durationSeconds Int
+  requiredLevel   Int             @default(1)
+  objectives      Json            @default("[]")
   rewards         Json
   isActive        Boolean         @default(true)
   createdAt       DateTime        @default(now())
@@ -261,12 +272,18 @@ model QuestTemplate {
 }
 
 model QuestProgress {
-  id          String        @id @default(cuid())
-  characterId String
-  questId     String
-  status      String
-  completedAt DateTime?
-  quest       QuestTemplate @relation(fields: [questId], references: [id], onDelete: Cascade)
+  id              String                 @id @default(cuid())
+  characterId     String
+  questId         String
+  status          String
+  progress        Json                   @default("{}")
+  acceptedAt      DateTime               @default(now())
+  completedAt     DateTime?
+  claimedAt       DateTime?
+  rewardStorageId String?                @unique
+  character       Character              @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  quest           QuestTemplate          @relation(fields: [questId], references: [id], onDelete: Cascade)
+  rewardStorage   ActivityRewardStorage? @relation(fields: [rewardStorageId], references: [id], onDelete: SetNull)
 
   @@unique([characterId, questId])
   @@index([characterId, status])
@@ -282,6 +299,7 @@ model QuestAttempt {
   enemySnapshot  Json
   playerSnapshot Json
   combatResult   Json?
+  character      Character     @relation(fields: [characterId], references: [id], onDelete: Cascade)
   quest          QuestTemplate @relation(fields: [questId], references: [id], onDelete: Cascade)
 
   @@index([characterId, questId])
@@ -328,6 +346,9 @@ model ExpeditionInstance {
   combatResults         Json
   currentHp             Int
   rewardSummary         Json
+  healingThreshold     Float                 @default(0.4)
+  claimedAt            DateTime?
+  character            Character             @relation(fields: [characterId], references: [id], onDelete: Cascade)
   template              ExpeditionTemplate    @relation(fields: [templateId], references: [id], onDelete: Cascade)
   encounters            ExpeditionEncounter[]
 
@@ -360,6 +381,9 @@ model ActivityQueueEntry {
   scheduledAt  DateTime  @default(now())
   startedAt    DateTime?
   completedAt  DateTime?
+  resultId     String?
+  rewardClaimedAt DateTime?
+  character    Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
 
   @@unique([characterId, position])
   @@index([characterId, status, position])
@@ -372,8 +396,11 @@ model ActivityRewardStorage {
   claimed     Boolean          @default(false)
   claimedAt   DateTime?
   createdAt   DateTime         @default(now())
+  character   Character        @relation(fields: [characterId], references: [id], onDelete: Cascade)
   rewards     ActivityReward[]
+  questProgress QuestProgress?
 
+  @@unique([characterId, activityId])
   @@index([characterId, claimed])
 }
 
@@ -383,15 +410,32 @@ model ActivityReward {
   activityId     String
   storageId      String?
   rewardType     String
-  itemInstanceId String?
+  itemInstanceId String?                @unique
   xp             Int                    @default(0)
   gold           Int                    @default(0)
   quantity       Int                    @default(1)
   claimed        Boolean                @default(false)
   createdAt      DateTime               @default(now())
+  character      Character              @relation(fields: [characterId], references: [id], onDelete: Cascade)
   storage        ActivityRewardStorage? @relation(fields: [storageId], references: [id], onDelete: Cascade)
+  itemInstance   ItemInstance?          @relation(fields: [itemInstanceId], references: [id], onDelete: SetNull)
 
   @@index([characterId, claimed])
+}
+
+model QuestEvent {
+  id          String    @id @default(cuid())
+  characterId String
+  sourceKey   String
+  eventType   String
+  targetId    String
+  quantity    Int       @default(1)
+  occurredAt  DateTime  @default(now())
+  metadata    Json?
+  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, sourceKey])
+  @@index([characterId, eventType, targetId])
 }
 
 enum Race {

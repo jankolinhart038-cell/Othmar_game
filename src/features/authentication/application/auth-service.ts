@@ -4,10 +4,10 @@ import { assertSessionSecretConfigured, createSession, setSessionCookie } from "
 import { AppError } from "@/shared/errors/app-error";
 import { loginSchema, registerSchema, type LoginInput, type RegisterInput } from "@/shared/validation/auth";
 import { createDemoUser, findDemoUser } from "@/features/authentication/infrastructure/demo-user-store";
+import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode";
 
 function usesDemoAuth() {
-  return process.env.NODE_ENV !== "production"
-    && (process.env.AUTH_MODE === "memory" || !process.env.DATABASE_URL);
+  return usesDemoPersistence();
 }
 
 export async function registerUser(input: RegisterInput) {

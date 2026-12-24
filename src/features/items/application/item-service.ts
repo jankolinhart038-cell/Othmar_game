@@ -11,6 +11,7 @@ import {
   unequipDemoItem,
 } from "../infrastructure/demo-item-store";
 import { setDemoCharacter } from "@/features/characters/infrastructure/demo-character-store";
+import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode";
 import type { EquipmentSlot } from "../domain/types";
 import {
   equipPersistedItem,
@@ -26,8 +27,7 @@ const equipSchema = z.object({ itemInstanceId: z.string().min(1), slot: z.enum([
 const sellSchema = z.object({ itemInstanceId: z.string().min(1), operationId: z.string().min(1).max(128) });
 
 export function usesDemoItems() {
-  return process.env.NODE_ENV !== "production"
-    && (process.env.AUTH_MODE === "memory" || !process.env.DATABASE_URL);
+  return usesDemoPersistence();
 }
 
 function requirePersistentDatabase() {

@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { ItemArtwork } from "@/components/items/item-artwork";
+import { ItemHoverCard } from "@/components/items/item-hover-card";
 
 type ShopItem = { id: string; name: string; description: string; category: string; type: string; baseBuyPrice: number; baseSellPrice: number };
 
@@ -77,8 +79,13 @@ export default function ShopPage() {
       <div className="shop-grid">
         {shop.map((item) => (
           <article className="panel shop-item" key={item.id}>
-            <p className="eyebrow">{item.category}</p>
-            <h2>{item.name}</h2>
+            <ItemHoverCard item={item} className="shop-item-hover">
+              <ItemArtwork size={60} />
+              <div>
+                <p className="eyebrow">{item.category}</p>
+                <h2>{item.name}</h2>
+              </div>
+            </ItemHoverCard>
             <p>{item.description}</p>
             <p>Buy {item.baseBuyPrice} · Sell {item.baseSellPrice}</p>
             <button className="button-primary" type="button" disabled={pendingTemplateId === item.id} onClick={() => buy(item.id)}>

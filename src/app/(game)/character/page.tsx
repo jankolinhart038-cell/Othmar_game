@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import type { CharacterDto } from "@/features/characters/contracts/character";
 import type { AttributeName } from "@/features/characters/domain/attributes";
 import { Panel } from "@/components/ui/panel";
+import { CharacterPortrait } from "@/components/characters/character-portrait";
 
 const ATTRIBUTES: readonly { key: AttributeName; label: string }[] = [
   { key: "strength", label: "Strength" },
@@ -68,7 +69,15 @@ export default function CharacterPage() {
     <>
       <p className={`eyebrow race-${character.race.toLowerCase()}`}>{character.race}</p>
       <h1>{character.name}</h1>
-      <div className="page-grid">
+      <div className="character-overview">
+        <div className="character-profile-portrait">
+          <CharacterPortrait
+            race={character.race}
+            appearance={character.appearance}
+            name={character.name}
+          />
+        </div>
+        <div className="page-grid">
         <Panel title="Progression">
           <p>Level {character.level}</p>
           <p>{xpLabel}</p>
@@ -131,6 +140,7 @@ export default function CharacterPage() {
           <p>Gold: <strong>{character.goldMinor}</strong> minor units</p>
           <p>Ash Seals: <strong>{character.ashSeals}</strong></p>
         </Panel>
+        </div>
       </div>
     </>
   );

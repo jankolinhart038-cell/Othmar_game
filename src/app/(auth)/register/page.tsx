@@ -17,7 +17,7 @@ export default function RegisterPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(Object.fromEntries(form)),
     });
-    if (response.ok) router.push("/dashboard");
+    if (response.ok) router.push("/intro");
     else {
       const body = await response.json();
       setError(body.message ?? "Registration failed.");

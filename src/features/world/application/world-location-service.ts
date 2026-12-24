@@ -1,5 +1,5 @@
 import { getCharacter } from "@/features/characters/application/character-service";
-import { hasCompletedQuest } from "@/features/activities/application/activity-service";
+import { hasCompletedQuestForCharacter } from "@/features/activities/application/activity-service";
 import { AppError } from "@/shared/errors/app-error";
 import { WORLD_LOCATIONS, type LocationState, type WorldLocation } from "../domain/location-registry";
 
@@ -12,9 +12,9 @@ export type WorldLocationView = WorldLocation & {
 export async function evaluateLocation(location: WorldLocation): Promise<WorldLocationView> {
   const character = await getCharacter();
   if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
-  const completed = (questId: string) => hasCompletedQuest(character.id, questId);
+  const completed = (questId: string) => hasCompletedQuestForCharacter(character.id, questId);
 
-  const requirementStatus = location.requirements.map((requirement) => {
+  const requirementStatus = await Promise.all(location.requirements.map(async (requirement) => {
     if (requirement.type === "MIN_LEVEL") {
       return {
         type: requirement.type,
@@ -25,11 +25,11 @@ export async function evaluateLocation(location: WorldLocation): Promise<WorldLo
     return {
       type: requirement.type,
       label: requirement.label,
-      satisfied: completed(requirement.questId),
+      satisfied: await completed(requirement.questId),
     };
-  });
+  }));
   const unlocked = requirementStatus.every((requirement) => requirement.satisfied);
-  const sagaCompleted = completed("main-saga-finale");
+  const sagaCompleted = await completed("main-saga-finale");
   let state: LocationState = unlocked ? "unlocked" : "locked";
   if (location.id === "vesperfall" && !sagaCompleted) state = "current";
   if (sagaCompleted && location.id === "othmars-spire") state = "completed";

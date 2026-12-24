@@ -3,17 +3,18 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "node scripts/run-local-command.mjs next dev",
     "build": "next build",
-    "start": "next start",
+    "start": "node scripts/run-local-command.mjs next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --exclude \"**/*.integration.test.ts\"",
-    "test:watch": "vitest",
+    "test:watch": "vitest --exclude \"**/*.integration.test.ts\"",
     "test:integration": "node scripts/check-test-database.mjs",
+    "test:e2e": "playwright test",
     "prisma:generate": "prisma generate",
-    "prisma:migrate": "prisma migrate dev",
-    "prisma:seed": "tsx prisma/seed.ts"
+    "prisma:migrate": "node scripts/run-local-command.mjs prisma migrate dev",
+    "prisma:seed": "node scripts/run-local-command.mjs tsx prisma/seed.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.19.1",
@@ -25,6 +26,7 @@
     "zod": "^3.25.76"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/turbopack": "4.3.3",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.3",

@@ -5,9 +5,10 @@ import { enemyTemplateSchema } from "../domain/validation";
 import { generateEnemySnapshot } from "../domain/generator";
 import type { EnemyTemplate } from "../domain/types";
 import { DEMO_ENEMY_TEMPLATES, findDemoEnemyTemplate } from "../infrastructure/demo-enemy-store";
+import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode";
 
 function usesDemoEnemies() {
-  return process.env.AUTH_MODE === "memory" || !process.env.DATABASE_URL;
+  return usesDemoPersistence();
 }
 
 function templateFromPrisma(record: {

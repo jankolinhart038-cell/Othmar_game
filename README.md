@@ -2,29 +2,66 @@
 
 Dark fantasy RPG foundation built with Next.js, TypeScript, Tailwind CSS, Prisma and PostgreSQL.
 
-## Local setup
+## Local development
 
-1. Copy `.env.example` to `.env.local`.
-2. Set `DATABASE_URL`, `DIRECT_URL` and `SESSION_SECRET` for your external PostgreSQL deployment.
-3. Run `npm install`.
-4. Run `npx prisma migrate dev`.
-5. Run `npm run dev`.
+The local setup uses a separate PostgreSQL 17 cluster owned by the current Windows user. It listens only on `127.0.0.1:5433`, in `%LOCALAPPDATA%\Othmar\PostgreSQL\17\data`, and does not change or stop the existing PostgreSQL Windows service.
 
-Prisma is provider-neutral and is not tied to Prisma Postgres. Database migrations are never executed automatically during application build.
+Run these commands from PowerShell in the repository root:
 
-When `DATABASE_URL` is not configured, local development automatically uses an in-memory authentication store so the interface can be exercised without a database. This mode is not persistent and must not be used in production.
+```powershell
+.\scripts\setup-local-postgres.ps1
+npm run prisma:migrate
+npm run prisma:seed
+npm run dev
+```
+
+The setup script requires PostgreSQL 17 binaries under `C:\Program Files\PostgreSQL\17\bin`, creates separate `othmar_dev` and `othmar_test` databases, enables SCRAM-SHA-256, and generates local-only credentials. It writes them to ignored `.env.local`, `.env.test.local` and `.env.pgcluster.local` files without printing secrets. It removes production URL aliases and the Vercel OIDC token from the ignored root `.env`; Vercel project settings are not changed.
+
+`npm run dev`, `npm start`, `npm run prisma:migrate` and `npm run prisma:seed` validate the target before starting. They require the exact local development database on port 5433; production and any remote host are rejected. Vercel's platform-managed runtime is unchanged. Integration tests load `.env.test.local` when `TEST_DATABASE_URL` is not already set, validate the test database target, apply migrations to `othmar_test`, then run the integration suite. `npm test` and `npm run test:watch` exclude integration tests.
+
+Prisma 6.19.1 loads the repository's `prisma.config.ts` for direct CLI invocations too. Database CLI operations, including URL-override flags, are restricted to `othmar_dev` or `othmar_test` on `127.0.0.1:5433`. Prefer the guarded npm scripts. Do not override the config with `--config` or invoke Prisma's engine binaries directly. Prisma migrations are not run automatically during build or startup.
+
+### Local PostgreSQL recovery
+
+Check the isolated cluster:
+
+```powershell
+$pgBin = 'C:\Program Files\PostgreSQL\17\bin'
+$data = Join-Path $env:LOCALAPPDATA 'Othmar\PostgreSQL\17\data'
+& "$pgBin\pg_ctl.exe" -D $data status
+```
+
+Start only the isolated port-5433 cluster:
+
+```powershell
+$pgBin = 'C:\Program Files\PostgreSQL\17\bin'
+$data = Join-Path $env:LOCALAPPDATA 'Othmar\PostgreSQL\17\data'
+$log = Join-Path $env:LOCALAPPDATA 'Othmar\PostgreSQL\17\postgres.log'
+& "$pgBin\pg_ctl.exe" -D $data -l $log -o '-h 127.0.0.1 -p 5433' -w start
+```
+
+Stop only the isolated port-5433 cluster:
+
+```powershell
+$pgBin = 'C:\Program Files\PostgreSQL\17\bin'
+$data = Join-Path $env:LOCALAPPDATA 'Othmar\PostgreSQL\17\data'
+& "$pgBin\pg_ctl.exe" -D $data -m fast stop
+```
+
+The setup script refuses to overwrite an existing data directory or local credential files. If the cluster or its admin credential is lost, preserve the data directory and recover it deliberately; do not rerun `initdb`, reset the database, or remove the directory as a shortcut. Keep the existing PostgreSQL service on port 5432 and all Vercel production settings separate.
 
 ## Production authentication
 
 Session cookies are signed with `SESSION_SECRET`. Set this variable in the Vercel **Production** environment before deploying; the value must contain at least 32 characters and should be generated from cryptographically secure randomness. Set a separate secret for **Preview** if authentication is used on preview deployments. Do not expose it with a `NEXT_PUBLIC_` prefix or commit it to the repository.
 
-The secret must remain stable across function instances and deployments. Rotating it invalidates existing sessions. Production authentication never falls back to in-memory demo users when database or session configuration is missing.
+The secret must remain stable across function instances and deployments. Rotating it invalidates existing sessions. Production authentication and database-backed features never select demo persistence when production configuration is missing.
 
 ## Validation
 
-```powers
+```powershell
 npm run typecheck
 npm run lint
 npm test
+npm run test:integration
 npm run build
 ```

@@ -8,15 +8,18 @@ import { grantXp, xpRequiredForLevel } from "../domain/progression";
 import { validateAllocation } from "../domain/allocation";
 import { initialAttributes } from "../domain/attributes";
 import { createDemoCharacter, getDemoCharacter, setDemoCharacter } from "../infrastructure/demo-character-store";
+import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode";
+import { readCharacterAppearance } from "../domain/appearance";
 
 function usesDemoCharacters() {
-  return process.env.AUTH_MODE === "memory" || !process.env.DATABASE_URL;
+  return usesDemoPersistence();
 }
 
 function toDto(character: {
   id: string;
   name: string;
   race: "VALKOR" | "MORVATH";
+  appearance: unknown;
   level: number;
   xp: number;
   strength: number;
@@ -40,6 +43,7 @@ function toDto(character: {
     id: character.id,
     name: character.name,
     race: character.race,
+    appearance: readCharacterAppearance(character.appearance, character.race),
     level: character.level,
     xp: character.xp,
     xpForNextLevel,
@@ -71,7 +75,7 @@ export async function createCharacter(input: CreateCharacterInput) {
   const data = createCharacterSchema.parse(input);
 
   if (usesDemoCharacters()) {
-    const result = createDemoCharacter(userId, data.name, data.race);
+    const result = createDemoCharacter(userId, data.name, data.race, data.appearance);
     if (!result.ok && result.reason === "ONE_CHARACTER_ALLOWED") {
       throw new AppError("This account already has an active character.", "CHARACTER_EXISTS", 409);
     }
@@ -85,6 +89,7 @@ export async function createCharacter(input: CreateCharacterInput) {
         userId,
         name: data.name,
         race: data.race,
+        appearance: data.appearance,
         level: 1,
         xp: 0,
         ...initialAttributes(),

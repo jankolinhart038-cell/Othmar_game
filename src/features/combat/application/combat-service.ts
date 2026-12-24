@@ -1,9 +1,6 @@
 import { z } from "zod";
 import { getSession } from "@/infrastructure/auth/session";
 import { getCharacter } from "@/features/characters/application/character-service";
-import { getDemoInventory } from "@/features/items/infrastructure/demo-item-store";
-import { getDemoTemplate } from "@/features/items/infrastructure/demo-catalog";
-import { calculateDerivedStats } from "@/features/characters/domain/derived-stats";
 import { AppError } from "@/shared/errors/app-error";
 import { runCombat } from "../domain/engine";
 import type { CombatResult, CombatSnapshot } from "../domain/types";
@@ -11,6 +8,8 @@ import { prisma } from "@/infrastructure/database/client";
 import { generateEnemyForEncounter } from "@/features/enemies/application/enemy-service";
 import { grantXp } from "@/features/characters/domain/progression";
 import { setDemoCharacter } from "@/features/characters/infrastructure/demo-character-store";
+import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode";
+import { buildCombatSnapshot } from "./combat-snapshot";
 
 const startSchema = z.object({
   enemyName: z.string().trim().min(2).max(40).optional(),
@@ -26,59 +25,6 @@ function secureCombatSeed() {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
 }
 
-function snapshotCharacter(character: NonNullable<Awaited<ReturnType<typeof getCharacter>>>): CombatSnapshot {
-  const inventory = getDemoInventory(character.id);
-  const derived = calculateDerivedStats({
-    strength: character.strength,
-    agility: character.agility,
-    intelligence: character.intelligence,
-    endurance: character.endurance,
-    luck: character.luck,
-  });
-  const equipment = Object.values(inventory.equipment).filter((item) => item !== undefined);
-  const affixes = equipment.flatMap((item) => item.affixes);
-  const flat = (stat: string) => affixes
-    .filter((affix) => affix.stat === stat && affix.modifierType === "flat")
-    .reduce((sum, affix) => sum + affix.value, 0);
-
-  const weaponItem = inventory.equipment.WEAPON;
-  const template = weaponItem ? getDemoTemplate(weaponItem.templateId) : null;
-  const weapon = template && weaponItem ? {
-    templateId: template.id,
-    name: template.name,
-    damageType: template.damageType ?? "PHYSICAL",
-    primaryAttribute: template.primaryAttribute ?? "strength",
-    minDamage: template.minDamage ?? 1,
-    maxDamage: template.maxDamage ?? 1,
-  } : null;
-
-  const armor = flat("armor");
-  const magicalDefense = flat("magicalDefense");
-  const evadeEquipment = flat("dodge");
-  const criticalEquipment = flat("criticalChance");
-
-  return {
-    id: character.id,
-    name: character.name,
-    maximumHp: derived.maximumHp,
-    remainingHp: derived.maximumHp,
-    strength: character.strength,
-    agility: character.agility,
-    intelligence: character.intelligence,
-    endurance: character.endurance,
-    luck: character.luck,
-    weapon,
-    armor,
-    magicalDefense,
-    evadeChance: Math.min(0.30, derived.dodgeChance + evadeEquipment),
-    criticalChance: Math.min(0.50, derived.criticalChance + criticalEquipment),
-    criticalDamageMultiplier: derived.criticalDamageMultiplier + flat("criticalDamage"),
-    damageMitigation: derived.damageMitigation + flat("damageMitigation"),
-    physicalArmorPenetration: derived.physicalArmorPenetration,
-    magicalDefensePenetration: derived.magicalDefensePenetration,
-  };
-}
-
 export async function startCombat(input: unknown) {
   const data = startSchema.parse(input);
   const session = await getSession();
@@ -87,7 +33,7 @@ export async function startCombat(input: unknown) {
   if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
 
   const seed = data.seed ?? secureCombatSeed();
-  const player = snapshotCharacter(character);
+  const player = await buildCombatSnapshot(character);
   const enemySnapshot = data.templateId
     ? await generateEnemyForEncounter(
         data.templateId,
@@ -151,7 +97,7 @@ export async function startCombat(input: unknown) {
   };
   const result = runCombat({ combatType: "PVE", seed, attacker: player, defender: enemy });
   combatRecords.set(result.combatId, result);
-  if (process.env.DATABASE_URL && process.env.AUTH_MODE !== "memory") {
+  if (!usesDemoPersistence()) {
     await prisma.combatRecord.upsert({
       where: { id: result.combatId },
       update: {},
@@ -172,7 +118,7 @@ export async function startCombat(input: unknown) {
 
   if (result.status === "VICTORY" && enemySnapshot && !rewardClaims.has(result.combatId)) {
     rewardClaims.add(result.combatId);
-    if (process.env.DATABASE_URL && process.env.AUTH_MODE !== "memory") {
+    if (!usesDemoPersistence()) {
       await prisma.$transaction(async (tx) => {
         const claimed = await tx.combatRecord.updateMany({
           where: { id: result.combatId, rewardClaimed: false },
@@ -209,7 +155,7 @@ export async function getCombatResult(combatId: string) {
   const session = await getSession();
   if (!session) throw new AppError("Authentication required.", "UNAUTHORIZED", 401);
   let result = combatRecords.get(combatId);
-  if (!result && process.env.DATABASE_URL && process.env.AUTH_MODE !== "memory") {
+  if (!result && !usesDemoPersistence()) {
     const record = await prisma.combatRecord.findUnique({ where: { id: combatId } });
     if (record) {
       result = {

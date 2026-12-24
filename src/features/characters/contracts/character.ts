@@ -1,11 +1,13 @@
 import type { CharacterRace } from "../domain/races";
 import type { AttributeName } from "../domain/attributes";
 import type { DerivedStats } from "../domain/derived-stats";
+import type { CharacterAppearance } from "../domain/appearance";
 
 export type CharacterDto = {
   id: string;
   name: string;
   race: CharacterRace;
+  appearance: CharacterAppearance;
   level: number;
   xp: number;
   xpForNextLevel: number | null;
@@ -21,5 +23,9 @@ export type CharacterDto = {
   derivedStats: DerivedStats;
 };
 
-export type CreateCharacterInput = { name: string; race: CharacterRace };
+export type CreateCharacterInput = {
+  name: string;
+  race: CharacterRace;
+  appearance?: CharacterAppearance;
+};
 export type AllocateAttributeInput = { attribute: AttributeName; points: number };

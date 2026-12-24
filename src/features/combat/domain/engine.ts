@@ -9,14 +9,19 @@ export type CombatInput = {
   seed: string;
   attacker: CombatSnapshot;
   defender: CombatSnapshot;
+  preserveRemainingHp?: boolean;
 };
 
 export function runCombat(input: CombatInput): CombatResult {
   const random = createCombatRandom(input.seed);
   const attacker = structuredClone(input.attacker);
   const defender = structuredClone(input.defender);
-  attacker.remainingHp = attacker.maximumHp;
-  defender.remainingHp = defender.maximumHp;
+  attacker.remainingHp = input.preserveRemainingHp
+    ? Math.max(0, Math.min(attacker.maximumHp, attacker.remainingHp))
+    : attacker.maximumHp;
+  defender.remainingHp = input.preserveRemainingHp
+    ? Math.max(0, Math.min(defender.maximumHp, defender.remainingHp))
+    : defender.maximumHp;
   const snapshots: [CombatSnapshot, CombatSnapshot] = [structuredClone(attacker), structuredClone(defender)];
 
   let currentAttacker = random() < 0.5 ? attacker : defender;
