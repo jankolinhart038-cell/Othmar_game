@@ -2,8 +2,12 @@
   "name": "othmar",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "node scripts/run-local-command.mjs next dev",
+    "prebuild": "npm run prisma:generate",
     "build": "next build",
     "start": "node scripts/run-local-command.mjs next start",
     "lint": "eslint",
@@ -17,11 +21,12 @@
     "prisma:seed": "node scripts/run-local-command.mjs tsx prisma/seed.ts"
   },
   "dependencies": {
-    "@prisma/client": "^6.19.1",
+    "@prisma/client": "6.19.1",
     "bcryptjs": "^2.4.3",
     "dotenv": "^16.6.1",
     "jose": "^5.10.0",
     "next": "16.5.3",
+    "prisma": "6.19.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "zod": "^3.25.76"
@@ -38,7 +43,6 @@
     "eslint": "^9.39.5",
     "eslint-config-next": "16.5.3",
     "jsdom": "^25.0.1",
-    "prisma": "^6.19.1",
     "tailwindcss": "4.3.3",
     "tsx": "^4.23.16",
     "typescript": "^5",

@@ -21,6 +21,9 @@ The setup script requires PostgreSQL 17 binaries under `C:\Program Files\Postgre
 
 Prisma 6.19.1 loads the repository's `prisma.config.ts` for direct CLI invocations too. Database CLI operations, including URL-override flags, are restricted to `othmar_dev` or `othmar_test` on `127.0.0.1:5433`. Prefer the guarded npm scripts. Do not override the config with `--config` or invoke Prisma's engine binaries directly. Prisma migrations are not run automatically during build or startup.
 
+`npm run build` explicitly generates Prisma Client from `prisma/schema.prisma` before running the Next.js production build. Client generation uses the local Prisma CLI and does not connect to a database. Keep `prisma` and `@prisma/client` on the same pinned version.
+The project requests Node.js 22.x through `engines.node` so Vercel builds use a supported, consistent runtime instead of the platform default.
+
 ### Local PostgreSQL recovery
 
 Check the isolated cluster:
@@ -55,6 +58,16 @@ The setup script refuses to overwrite an existing data directory or local creden
 Session cookies are signed with `SESSION_SECRET`. Set this variable in the Vercel **Production** environment before deploying; the value must contain at least 32 characters and should be generated from cryptographically secure randomness. Set a separate secret for **Preview** if authentication is used on preview deployments. Do not expose it with a `NEXT_PUBLIC_` prefix or commit it to the repository.
 
 The secret must remain stable across function instances and deployments. Rotating it invalidates existing sessions. Production authentication and database-backed features never select demo persistence when production configuration is missing.
+
+## Production activity scheduler
+
+Vercel Cron is not configured. To keep expedition activity processing running in production, configure cron-job.org or another external scheduler to call this endpoint every minute:
+
+- URL: `https://<production-domain>/api/internal/activities/resolve`
+- Method: `GET`
+- Header: `Authorization: Bearer <CRON_SECRET>`
+
+Set `CRON_SECRET` in the Vercel project's **Production Environment Variables** and use that value as the scheduler's bearer token. The endpoint rejects missing or incorrect tokens; player-triggered catch-up remains available if the external scheduler is delayed or not yet configured.
 
 ## Validation
 

@@ -4,6 +4,7 @@ import { prisma } from "@/infrastructure/database/client";
 import { assertSafeIntegrationDatabaseEnvironment } from "@/features/items/infrastructure/test-database-safety";
 import { equipPersistedItem, purchasePersistedItem } from "@/features/items/infrastructure/prisma-item-repository";
 import { generateEnemyForEncounter } from "@/features/enemies/application/enemy-service";
+import { GET as resolveActivities } from "@/app/api/internal/activities/resolve/route";
 
 assertSafeIntegrationDatabaseEnvironment({
   DATABASE_URL: process.env.DATABASE_URL,
@@ -17,6 +18,11 @@ const authState = vi.hoisted(() => ({
 
 vi.mock("@/infrastructure/auth/session", () => ({
   getSession: async () => (authState.userId ? { sub: authState.userId, email: "act-test@invalid", name: "Activity Tester", role: "PLAYER" } : null),
+}));
+
+vi.mock("next/server", async (importOriginal) => ({
+  ...await importOriginal<typeof import("next/server")>(),
+  connection: async () => undefined,
 }));
 
 import {
@@ -849,6 +855,38 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
     const character = await prisma.character.findUniqueOrThrow({ where: { id: characterId } });
     expect(character.xp).toBe(85);
     expect(character.goldMinor).toBe(536);
+  });
+
+  it("resolves activities through the authenticated scheduler endpoint without duplicating rewards", async () => {
+    vi.stubEnv("CRON_SECRET", "integration-test-secret");
+    try {
+      await getAvailableActivities();
+      await scheduleActivity({ activityType: "EXPEDITION", activityId: "short-route" });
+      const activeEntry = (await getQueue()).find((entry) => entry.status === "ACTIVE");
+      const instanceId = activeEntry!.resultId!;
+      const past = new Date(Date.now() - 10_000);
+      await prisma.expeditionInstance.update({ where: { id: instanceId }, data: { nextEncounterAt: past } });
+      await prisma.expeditionEncounter.updateMany({
+        where: { expeditionId: instanceId },
+        data: { scheduledAt: past },
+      });
+
+      const request = () => resolveActivities(new Request("http://localhost/api/internal/activities/resolve", {
+        headers: { authorization: "Bearer integration-test-secret" },
+      }));
+      const firstResponse = await request();
+      expect(firstResponse.status).toBe(200);
+      expect(await firstResponse.json()).toMatchObject({ resolvedEncounters: 1 });
+      const xpAfterResolution = (await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).xp;
+
+      const repeatedResponse = await request();
+      expect(repeatedResponse.status).toBe(200);
+      expect(await repeatedResponse.json()).toMatchObject({ resolvedEncounters: 0 });
+      expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).xp).toBe(xpAfterResolution);
+      expect(await prisma.combatRecord.count({ where: { id: `activity-combat-${instanceId}-0` } })).toBe(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("keeps encounter items in central storage when inventory is full", async () => {

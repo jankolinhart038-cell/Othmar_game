@@ -1,11 +1,5 @@
 {
   "framework": "nextjs",
   "buildCommand": "npm run build",
-  "installCommand": "npm install",
-  "crons": [
-    {
-      "path": "/api/internal/activities/resolve",
-      "schedule": "* * * * *"
-    }
-  ]
+  "installCommand": "npm install"
 }
