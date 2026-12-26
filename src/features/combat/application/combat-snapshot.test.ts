@@ -10,6 +10,7 @@ const state = vi.hoisted(() => ({
       template: {
         id: string;
         name: string;
+        imagePath?: string | null;
         damageType: string | null;
         primaryAttribute: string | null;
         minDamage: number | null;
@@ -31,7 +32,9 @@ vi.mock("@/infrastructure/database/client", () => ({
   },
 }));
 
-import { buildCombatSnapshot } from "./combat-snapshot";
+import { buildCombatSnapshot, toEnemyCombatSnapshot } from "./combat-snapshot";
+import { getDefaultAppearance } from "@/features/characters/domain/appearance";
+import type { EnemySnapshot } from "@/features/enemies/domain/types";
 
 describe("buildCombatSnapshot", () => {
   const baseCharacter = {
@@ -43,6 +46,8 @@ describe("buildCombatSnapshot", () => {
     intelligence: 10,
     endurance: 11,
     luck: 10,
+    race: "VALKOR" as const,
+    appearance: null,
   };
 
   beforeEach(() => {
@@ -63,6 +68,7 @@ describe("buildCombatSnapshot", () => {
           template: {
             id: "iron-sword",
             name: "Iron Sword",
+            imagePath: "/assets/weapons/sword0.png",
             damageType: "PHYSICAL",
             primaryAttribute: "strength",
             minDamage: 24,
@@ -98,6 +104,48 @@ describe("buildCombatSnapshot", () => {
       primaryAttribute: "strength",
       minDamage: 40,
       maxDamage: 50,
+      imagePath: "/assets/weapons/sword0.png",
+    });
+    expect(snapshot.visuals).toEqual({
+      kind: "PLAYER",
+      race: "VALKOR",
+      appearance: getDefaultAppearance("VALKOR"),
+    });
+  });
+
+  it("persists configured enemy and humanoid weapon artwork into the combat snapshot", () => {
+    const enemy: EnemySnapshot = {
+      templateId: "guard",
+      templateVersion: 1,
+      generatorVersion: "test",
+      name: "Ash Guard",
+      rank: "ELITE",
+      archetype: "WARRIOR",
+      imagePath: "/assets/enemies/guard.png",
+      weaponImagePath: "/assets/weapons/axe1.png",
+      encounterLevel: 10,
+      stats: {
+        maxHp: 100,
+        minDamage: 10,
+        maxDamage: 15,
+        attackType: "PHYSICAL",
+        armor: 2,
+        magicalDefense: 0,
+        evadeChance: 0,
+        criticalChance: 0,
+        criticalDamageMultiplier: 1.4,
+        damageMitigation: 0,
+      },
+      xpReward: 10,
+      goldReward: 5,
+      generationSeed: "server-seed",
+    };
+
+    expect(toEnemyCombatSnapshot(enemy, "enemy-1").visuals).toEqual({
+      kind: "ENEMY",
+      imagePath: "/assets/enemies/guard.png",
+      weaponImagePath: "/assets/weapons/axe1.png",
+      archetype: "WARRIOR",
     });
   });
 });

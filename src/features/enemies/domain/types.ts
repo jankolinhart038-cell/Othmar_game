@@ -1,3 +1,5 @@
+import type { BossPhase, CombatAbility } from "@/features/combat/domain/types";
+
 export type EnemyRank = "NORMAL" | "ELITE" | "BOSS";
 export type EnemyArchetype = "BEAST" | "WARRIOR" | "TANK" | "ASSASSIN" | "MAGE" | "GUARDIAN" | "BALANCED";
 export type EnemyAttackType = "PHYSICAL" | "MAGICAL";
@@ -24,6 +26,8 @@ export type EnemyTemplate = {
   name: string;
   slug: string;
   description: string;
+  imagePath?: string | null;
+  weaponImagePath?: string | null;
   rank: EnemyRank;
   archetype: EnemyArchetype;
   attackType: EnemyAttackType;
@@ -31,6 +35,11 @@ export type EnemyTemplate = {
   maxLevel: number;
   statOverrides: EnemyStatOverrides;
   rewardOverrides: EnemyRewardOverrides;
+  abilities?: CombatAbility[];
+  bossPhases?: BossPhase[];
+  locationSlug?: string | null;
+  isStoryBoss?: boolean;
+  failureCooldownSeconds?: number;
   difficulty: number;
   isActive: boolean;
   version: number;
@@ -56,9 +65,14 @@ export type EnemySnapshot = {
   name: string;
   rank: EnemyRank;
   archetype: EnemyArchetype;
+  imagePath?: string | null;
+  weaponImagePath?: string | null;
   encounterLevel: number;
   stats: EnemyCombatStats;
   xpReward: number;
   goldReward: number;
   generationSeed: string;
+  abilities?: CombatAbility[];
+  bossPhases?: BossPhase[];
 };
+

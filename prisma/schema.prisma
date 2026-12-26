@@ -22,24 +22,25 @@ model User {
 }
 
 model Character {
-  id                     String               @id @default(cuid())
-  userId                 String               @unique
-  name                   String               @unique
+  id                     String                  @id @default(cuid())
+  userId                 String                  @unique
+  name                   String                  @unique
   race                   Race
   appearance             Json?
-  level                  Int                  @default(1)
-  xp                     Int                  @default(0)
-  strength               Int                  @default(10)
-  agility                Int                  @default(10)
-  intelligence           Int                  @default(10)
-  endurance              Int                  @default(10)
-  luck                   Int                  @default(10)
-  unspentAttributePoints Int                  @default(0)
-  goldMinor              Int                  @default(0)
-  ashSeals               Int                  @default(0)
-  createdAt              DateTime             @default(now())
-  updatedAt              DateTime             @updatedAt
-  user                   User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  level                  Int                     @default(1)
+  xp                     Int                     @default(0)
+  strength               Int                     @default(10)
+  agility                Int                     @default(10)
+  intelligence           Int                     @default(10)
+  endurance              Int                     @default(10)
+  luck                   Int                     @default(10)
+  unspentAttributePoints Int                     @default(0)
+  goldMinor              Int                     @default(0)
+  ashSeals               Int                     @default(0)
+  currentLocationSlug    String                  @default("vesperfall")
+  createdAt              DateTime                @default(now())
+  updatedAt              DateTime                @updatedAt
+  user                   User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
   events                 CharacterEvent[]
   questEvents            QuestEvent[]
   questProgresses        QuestProgress[]
@@ -52,6 +53,9 @@ model Character {
   equipment              CharacterEquipment[]
   shopTransactions       ShopTransaction[]
   itemInstances          ItemInstance[]
+  bossEncounterStates    BossEncounterState[]
+  combatRecords          CombatRecord[]
+  expeditionOffers       ExpeditionOffer[]
 
   @@index([userId])
 }
@@ -61,6 +65,7 @@ model ItemTemplate {
   slug             String            @unique
   name             String
   description      String
+  imagePath        String?
   category         ItemCategory
   type             String
   behavior         ItemBehavior
@@ -169,45 +174,79 @@ model ShopTransaction {
 }
 
 model CombatRecord {
-  id            String    @id @default(cuid())
-  combatType    String
-  status        String
-  seed          String
-  winnerId      String?
-  loserId       String?
-  totalTurns    Int
-  snapshots     Json
-  finalStates   Json
-  combatLog     Json
-  rewardClaimed Boolean   @default(false)
-  claimedAt     DateTime?
-  createdAt     DateTime  @default(now())
+  id              String     @id @default(cuid())
+  characterId     String?
+  encounterType   String     @default("LEGACY")
+  encounterId     String?    @unique
+  idempotencyKey  String?
+  enemyTemplateId String?
+  combatType      String
+  status          String
+  seed            String
+  winnerId        String?
+  loserId         String?
+  totalTurns      Int
+  snapshots       Json
+  finalStates     Json
+  combatLog       Json
+  rewards         Json       @default("{}")
+  rewardClaimed   Boolean    @default(false)
+  claimedAt       DateTime?
+  completedAt     DateTime   @default(now())
+  createdAt       DateTime   @default(now())
+  character       Character? @relation(fields: [characterId], references: [id], onDelete: Cascade)
 
+  @@unique([characterId, idempotencyKey])
   @@index([combatType, createdAt])
   @@index([winnerId])
+  @@index([characterId, completedAt])
+  @@index([enemyTemplateId])
 }
 
 model EnemyTemplate {
-  id              String               @id @default(cuid())
-  name            String
-  slug            String               @unique
-  description     String
-  rank            EnemyRank
-  archetype       EnemyArchetype
-  attackType      EnemyAttackType
-  minLevel        Int
-  maxLevel        Int
-  statOverrides   Json
-  rewardOverrides Json
-  difficulty      Int                  @default(1)
-  version         Int                  @default(1)
-  isActive        Boolean              @default(true)
-  createdAt       DateTime             @default(now())
-  updatedAt       DateTime             @updatedAt
-  events          EnemyTemplateEvent[]
+  id                     String               @id @default(cuid())
+  name                   String
+  slug                   String               @unique
+  description            String
+  imagePath              String?
+  weaponImagePath        String?
+  rank                   EnemyRank
+  archetype              EnemyArchetype
+  attackType             EnemyAttackType
+  minLevel               Int
+  maxLevel               Int
+  statOverrides          Json
+  rewardOverrides        Json
+  abilities              Json                 @default("[]")
+  bossPhases             Json                 @default("[]")
+  locationSlug           String?
+  isStoryBoss            Boolean              @default(false)
+  failureCooldownSeconds Int                  @default(0)
+  difficulty             Int                  @default(1)
+  version                Int                  @default(1)
+  isActive               Boolean              @default(true)
+  createdAt              DateTime             @default(now())
+  updatedAt              DateTime             @updatedAt
+  events                 EnemyTemplateEvent[]
+  bossStates             BossEncounterState[]
 
   @@index([rank, isActive])
   @@index([archetype, isActive])
+}
+
+model BossEncounterState {
+  id              String        @id @default(cuid())
+  characterId     String
+  enemyTemplateId String
+  defeatedAt      DateTime?
+  cooldownUntil   DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  character       Character     @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  enemyTemplate   EnemyTemplate @relation(fields: [enemyTemplateId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, enemyTemplateId])
+  @@index([enemyTemplateId, defeatedAt])
 }
 
 model EnemyTemplateEvent {
@@ -233,17 +272,18 @@ model CharacterEvent {
 }
 
 model Location {
-  id          String               @id @default(cuid())
-  slug        String               @unique
-  name        String
-  description String
-  minLevel    Int                  @default(1)
-  unlockRules Json
-  isActive    Boolean              @default(true)
-  createdAt   DateTime             @default(now())
-  updatedAt   DateTime             @updatedAt
-  quests      QuestTemplate[]
-  expeditions ExpeditionTemplate[]
+  id               String               @id @default(cuid())
+  slug             String               @unique
+  name             String
+  description      String
+  minLevel         Int                  @default(1)
+  unlockRules      Json
+  isActive         Boolean              @default(true)
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+  quests           QuestTemplate[]
+  expeditions      ExpeditionTemplate[]
+  expeditionOffers ExpeditionOffer[]
 
   @@index([isActive])
 }
@@ -307,28 +347,51 @@ model QuestAttempt {
 }
 
 model ExpeditionTemplate {
-  id                       String               @id @default(cuid())
-  locationId               String
-  name                     String
-  slug                     String               @unique
-  description              String
-  minLevel                 Int
-  maxLevel                 Int
-  encounterCount           Int
-  encounterIntervalSeconds Int
-  allowedEnemyIds          Json
-  allowedRanks             Json
-  rankWeights              Json
-  enemyLevelOffset         Int                  @default(2)
-  rewards                  Json
-  completionBonus          Json
-  isActive                 Boolean              @default(true)
-  createdAt                DateTime             @default(now())
-  updatedAt                DateTime             @updatedAt
-  location                 Location             @relation(fields: [locationId], references: [id], onDelete: Cascade)
-  instances                ExpeditionInstance[]
+  id                        String               @id @default(cuid())
+  locationId                String
+  name                      String
+  slug                      String               @unique
+  description               String
+  difficulty                String               @default("NORMAL")
+  difficultyProfiles        Json?
+  recommendedLevel          Int?
+  minLevel                  Int
+  maxLevel                  Int
+  enemyMinLevel             Int?
+  enemyMaxLevel             Int?
+  encounterCount            Int
+  encounterIntervalSeconds  Int
+  encounterDurationByRank   Json?
+  difficultyTimeMultiplier  Float                @default(1)
+  completionBonusMultiplier Float                @default(1)
+  completionItemDrops       Json?
+  allowedEnemyIds           Json
+  allowedRanks              Json
+  rankWeights               Json
+  enemyLevelOffset          Int                  @default(2)
+  rewards                   Json
+  completionBonus           Json
+  isActive                  Boolean              @default(true)
+  createdAt                 DateTime             @default(now())
+  updatedAt                 DateTime             @updatedAt
+  location                  Location             @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  instances                 ExpeditionInstance[]
 
   @@index([locationId, isActive])
+}
+
+model ExpeditionOffer {
+  id          String    @id @default(cuid())
+  characterId String
+  locationId  String
+  templateIds Json
+  createdAt   DateTime  @default(now())
+  expiresAt   DateTime
+  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  location    Location  @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, locationId])
+  @@index([expiresAt])
 }
 
 model ExpeditionInstance {
@@ -336,6 +399,9 @@ model ExpeditionInstance {
   characterId           String
   templateId            String
   status                String
+  difficulty            String                @default("NORMAL")
+  configurationSnapshot Json?
+  retryOfExpeditionId   String?
   startedAt             DateTime
   nextEncounterAt       DateTime?
   completedAt           DateTime?
@@ -346,58 +412,68 @@ model ExpeditionInstance {
   combatResults         Json
   currentHp             Int
   rewardSummary         Json
-  healingThreshold     Float                 @default(0.4)
-  claimedAt            DateTime?
-  character            Character             @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  healingThreshold      Float                 @default(0.4)
+  claimedAt             DateTime?
+  character             Character             @relation(fields: [characterId], references: [id], onDelete: Cascade)
   template              ExpeditionTemplate    @relation(fields: [templateId], references: [id], onDelete: Cascade)
   encounters            ExpeditionEncounter[]
+  retryOfExpedition     ExpeditionInstance?   @relation("ExpeditionRetry", fields: [retryOfExpeditionId], references: [id], onDelete: SetNull)
+  retries               ExpeditionInstance[]  @relation("ExpeditionRetry")
+  queuedRetries         ActivityQueueEntry[]   @relation("QueuedExpeditionRetry")
 
   @@index([characterId, status])
   @@index([nextEncounterAt])
+  @@index([retryOfExpeditionId])
 }
 
 model ExpeditionEncounter {
-  id            String             @id @default(cuid())
-  expeditionId  String
-  index         Int
-  scheduledAt   DateTime
-  resolvedAt    DateTime?
-  status        String
-  enemySnapshot Json
-  combatResult  Json?
-  expedition    ExpeditionInstance @relation(fields: [expeditionId], references: [id], onDelete: Cascade)
+  id              String             @id @default(cuid())
+  expeditionId    String
+  index           Int
+  scheduledAt     DateTime
+  resolvedAt      DateTime?
+  status          String
+  durationSeconds Int                @default(0)
+  enemySnapshot   Json
+  combatResult    Json?
+  expedition      ExpeditionInstance @relation(fields: [expeditionId], references: [id], onDelete: Cascade)
 
   @@unique([expeditionId, index])
   @@index([scheduledAt, status])
 }
 
 model ActivityQueueEntry {
-  id           String    @id @default(cuid())
-  characterId  String
-  activityType String
-  activityId   String
-  position     Int
-  status       String
-  scheduledAt  DateTime  @default(now())
-  startedAt    DateTime?
-  completedAt  DateTime?
-  resultId     String?
+  id              String    @id @default(cuid())
+  characterId     String
+  activityType    String
+  activityId      String
+  difficulty      String?
+  configurationSnapshot Json?
+  retryOfExpeditionId String?
+  position        Int
+  status          String
+  scheduledAt     DateTime  @default(now())
+  startedAt       DateTime?
+  completedAt     DateTime?
+  resultId        String?
   rewardClaimedAt DateTime?
-  character    Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  character       Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  retryOfExpedition ExpeditionInstance? @relation("QueuedExpeditionRetry", fields: [retryOfExpeditionId], references: [id], onDelete: SetNull)
 
   @@unique([characterId, position])
+  @@unique([retryOfExpeditionId])
   @@index([characterId, status, position])
 }
 
 model ActivityRewardStorage {
-  id          String           @id @default(cuid())
-  characterId String
-  activityId  String
-  claimed     Boolean          @default(false)
-  claimedAt   DateTime?
-  createdAt   DateTime         @default(now())
-  character   Character        @relation(fields: [characterId], references: [id], onDelete: Cascade)
-  rewards     ActivityReward[]
+  id            String           @id @default(cuid())
+  characterId   String
+  activityId    String
+  claimed       Boolean          @default(false)
+  claimedAt     DateTime?
+  createdAt     DateTime         @default(now())
+  character     Character        @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  rewards       ActivityReward[]
   questProgress QuestProgress?
 
   @@unique([characterId, activityId])

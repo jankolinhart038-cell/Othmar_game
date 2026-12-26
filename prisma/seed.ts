@@ -1,9 +1,37 @@
 import { Prisma, PrismaClient } from "@prisma/client";
+import { EXPEDITION_DIFFICULTY_PROFILES } from "../src/features/activities/domain/expedition-rules";
 const prisma = new PrismaClient();
+
+const locations = [
+  {
+    id: "vesperfall",
+    slug: "vesperfall",
+    name: "Vesperfall",
+    description: "A frontier settlement surrounded by ash-marked roads.",
+    minLevel: 1,
+    unlockRules: { all: [{ type: "MIN_LEVEL", value: 1 }] },
+    isActive: true,
+  },
+  {
+    id: "mirewatch",
+    slug: "mirewatch",
+    name: "Mirewatch",
+    description: "A watchpost guarding the dangerous wetlands.",
+    minLevel: 8,
+    unlockRules: {
+      all: [
+        { type: "MIN_LEVEL", value: 8 },
+        { type: "QUEST_COMPLETED", questId: "travel-mirewatch" },
+      ],
+    },
+    isActive: true,
+  },
+];
 
 const templates = [
   {
     id: "iron-sword", slug: "iron-sword", name: "Iron Sword", description: "A plain tempered sword.",
+    imagePath: "/assets/weapons/sword0.png",
     category: "WEAPON" as const, type: "Sword", behavior: "EQUIPMENT" as const,
     equipmentSlot: "WEAPON" as const, handType: "ONE_HANDED" as const,
     stackable: false, maxStackSize: 1, requiredLevel: 1,
@@ -68,6 +96,7 @@ const enemies: Prisma.EnemyTemplateCreateManyInput[] = [
     slug: "corrupted-wolf",
     name: "Corrupted Wolf",
     description: "A lean hunter marked by the ash.",
+    imagePath: "/assets/enemies/wolf.jpeg",
     rank: "NORMAL",
     archetype: "BEAST",
     attackType: "PHYSICAL",
@@ -87,6 +116,7 @@ const enemies: Prisma.EnemyTemplateCreateManyInput[] = [
     slug: "alpha-wolf",
     name: "Alpha Wolf",
     description: "A seasoned pack leader guarding the frontier.",
+    imagePath: "/assets/enemies/wolf.jpeg",
     rank: "ELITE",
     archetype: "BEAST",
     attackType: "PHYSICAL",
@@ -103,20 +133,24 @@ const enemies: Prisma.EnemyTemplateCreateManyInput[] = [
   },
 ];
 
-const expeditions: Prisma.ExpeditionTemplateCreateManyInput[] = [
+const expeditions = [
   {
     id: "short-route",
-    locationId: "vesperfall",
+    locationSlug: "vesperfall",
     name: "Vesperfall Road",
     slug: "short-route",
     description: "A short patrol along the road outside Vesperfall.",
+    difficultyProfiles: EXPEDITION_DIFFICULTY_PROFILES as Prisma.InputJsonValue,
     minLevel: 1,
-    maxLevel: 10,
+    maxLevel: 50,
+    enemyMinLevel: 1,
+    enemyMaxLevel: 50,
     encounterCount: 1,
-    encounterIntervalSeconds: 5,
-    allowedEnemyIds: ["ashen-rat"],
-    allowedRanks: ["NORMAL"],
-    rankWeights: { NORMAL: 1, ELITE: 0 },
+    encounterIntervalSeconds: 60,
+    encounterDurationByRank: { NORMAL: 60, ELITE: 90 },
+    allowedEnemyIds: ["ashen-rat", "corrupted-wolf", "alpha-wolf"],
+    allowedRanks: ["NORMAL", "ELITE"],
+    rankWeights: { NORMAL: 1, ELITE: 0.1 },
     enemyLevelOffset: 0,
     rewards: {
       xpPerEnemy: 20,
@@ -128,14 +162,18 @@ const expeditions: Prisma.ExpeditionTemplateCreateManyInput[] = [
   },
   {
     id: "ashen-patrol",
-    locationId: "vesperfall",
+    locationSlug: "vesperfall",
     name: "Ashen Patrol",
     slug: "ashen-patrol",
     description: "A longer patrol through ground held by an ashbound pack.",
+    difficultyProfiles: EXPEDITION_DIFFICULTY_PROFILES as Prisma.InputJsonValue,
     minLevel: 5,
-    maxLevel: 25,
+    maxLevel: 50,
+    enemyMinLevel: 5,
+    enemyMaxLevel: 50,
     encounterCount: 3,
-    encounterIntervalSeconds: 10,
+    encounterIntervalSeconds: 60,
+    encounterDurationByRank: { NORMAL: 60, ELITE: 90 },
     allowedEnemyIds: ["corrupted-wolf", "alpha-wolf"],
     allowedRanks: ["NORMAL", "ELITE"],
     rankWeights: { NORMAL: 0.75, ELITE: 0.25 },
@@ -143,17 +181,147 @@ const expeditions: Prisma.ExpeditionTemplateCreateManyInput[] = [
     rewards: {
       xpPerEnemy: 45,
       goldPerEnemy: 20,
-      itemDrops: [{ templateId: "iron-helm", rarity: "COMMON", quantity: 1, chance: 0.25 }],
+      itemDrops: [{ templateId: "iron-helm", rarity: "COMMON", quantity: 1, chance: 0.25, rank: "ELITE" }],
+    },
+    completionBonus: { xp: 100, gold: 60, items: [] },
+    isActive: true,
+  },
+  {
+    id: "rat-burrow",
+    locationSlug: "vesperfall",
+    name: "Ashen Rat Burrow",
+    slug: "rat-burrow",
+    description: "Clear a scavenger den beneath the old road.",
+    difficultyProfiles: EXPEDITION_DIFFICULTY_PROFILES as Prisma.InputJsonValue,
+    minLevel: 1,
+    maxLevel: 10,
+    enemyMinLevel: 1,
+    enemyMaxLevel: 10,
+    encounterCount: 2,
+    encounterIntervalSeconds: 60,
+    encounterDurationByRank: { NORMAL: 60 },
+    allowedEnemyIds: ["ashen-rat"],
+    allowedRanks: ["NORMAL"],
+    rankWeights: { NORMAL: 1, ELITE: 0 },
+    enemyLevelOffset: 0,
+    rewards: {
+      xpPerEnemy: 20,
+      goldPerEnemy: 8,
+      itemDrops: [{ templateId: "iron-sword", rarity: "COMMON", quantity: 1, chance: 1 }],
+    },
+    completionBonus: { xp: 50, gold: 24, items: [] },
+    isActive: true,
+  },
+  {
+    id: "road-watch",
+    locationSlug: "vesperfall",
+    name: "Vesperfall Road Watch",
+    slug: "road-watch",
+    description: "Watch the crossing where the frontier road meets the wolf trails.",
+    difficultyProfiles: EXPEDITION_DIFFICULTY_PROFILES as Prisma.InputJsonValue,
+    minLevel: 1,
+    maxLevel: 50,
+    enemyMinLevel: 1,
+    enemyMaxLevel: 50,
+    encounterCount: 2,
+    encounterIntervalSeconds: 60,
+    encounterDurationByRank: { NORMAL: 60, ELITE: 90 },
+    allowedEnemyIds: ["ashen-rat", "corrupted-wolf", "alpha-wolf"],
+    allowedRanks: ["NORMAL", "ELITE"],
+    rankWeights: { NORMAL: 0.9, ELITE: 0.1 },
+    enemyLevelOffset: 0,
+    rewards: {
+      xpPerEnemy: 45,
+      goldPerEnemy: 20,
+      itemDrops: [{ templateId: "iron-helm", rarity: "COMMON", quantity: 1, chance: 0.25, rank: "ELITE" }],
+    },
+    completionBonus: { xp: 50, gold: 24, items: [] },
+    isActive: true,
+  },
+  {
+    id: "mirewatch-perimeter",
+    locationSlug: "mirewatch",
+    name: "Mirewatch Perimeter",
+    slug: "mirewatch-perimeter",
+    description: "Patrol the raised paths around Mirewatch.",
+    difficultyProfiles: EXPEDITION_DIFFICULTY_PROFILES as Prisma.InputJsonValue,
+    minLevel: 8,
+    maxLevel: 50,
+    enemyMinLevel: 8,
+    enemyMaxLevel: 50,
+    encounterCount: 2,
+    encounterIntervalSeconds: 60,
+    encounterDurationByRank: { NORMAL: 60, ELITE: 90 },
+    allowedEnemyIds: ["corrupted-wolf", "alpha-wolf"],
+    allowedRanks: ["NORMAL", "ELITE"],
+    rankWeights: { NORMAL: 0.8, ELITE: 0.2 },
+    enemyLevelOffset: 0,
+    rewards: {
+      xpPerEnemy: 45,
+      goldPerEnemy: 20,
+      itemDrops: [{ templateId: "iron-helm", rarity: "COMMON", quantity: 1, chance: 0.25, rank: "ELITE" }],
+    },
+    completionBonus: { xp: 50, gold: 24, items: [] },
+    isActive: true,
+  },
+  {
+    id: "mirewatch-crossing",
+    locationSlug: "mirewatch",
+    name: "Greywater Crossing",
+    slug: "mirewatch-crossing",
+    description: "Secure the crossings used by the wetland hunters.",
+    difficultyProfiles: EXPEDITION_DIFFICULTY_PROFILES as Prisma.InputJsonValue,
+    minLevel: 8,
+    maxLevel: 50,
+    enemyMinLevel: 8,
+    enemyMaxLevel: 50,
+    encounterCount: 3,
+    encounterIntervalSeconds: 60,
+    encounterDurationByRank: { NORMAL: 60, ELITE: 90 },
+    allowedEnemyIds: ["corrupted-wolf", "alpha-wolf"],
+    allowedRanks: ["NORMAL", "ELITE"],
+    rankWeights: { NORMAL: 0.7, ELITE: 0.3 },
+    enemyLevelOffset: 1,
+    rewards: {
+      xpPerEnemy: 45,
+      goldPerEnemy: 20,
+      itemDrops: [{ templateId: "iron-helm", rarity: "COMMON", quantity: 1, chance: 0.25, rank: "ELITE" }],
+    },
+    completionBonus: { xp: 100, gold: 60, items: [] },
+    isActive: true,
+  },
+  {
+    id: "mirewatch-hunters",
+    locationSlug: "mirewatch",
+    name: "Hunters in the Reeds",
+    slug: "mirewatch-hunters",
+    description: "Drive the ashbound pack away from the outer reed beds.",
+    difficultyProfiles: EXPEDITION_DIFFICULTY_PROFILES as Prisma.InputJsonValue,
+    minLevel: 8,
+    maxLevel: 50,
+    enemyMinLevel: 8,
+    enemyMaxLevel: 50,
+    encounterCount: 4,
+    encounterIntervalSeconds: 60,
+    encounterDurationByRank: { NORMAL: 60, ELITE: 90 },
+    allowedEnemyIds: ["corrupted-wolf", "alpha-wolf"],
+    allowedRanks: ["NORMAL", "ELITE"],
+    rankWeights: { NORMAL: 0.6, ELITE: 0.4 },
+    enemyLevelOffset: 1,
+    rewards: {
+      xpPerEnemy: 45,
+      goldPerEnemy: 20,
+      itemDrops: [{ templateId: "iron-helm", rarity: "COMMON", quantity: 1, chance: 0.25, rank: "ELITE" }],
     },
     completionBonus: { xp: 100, gold: 60, items: [] },
     isActive: true,
   },
 ];
 
-const quests: Prisma.QuestTemplateCreateManyInput[] = [
+const quests = [
   {
     id: "first-foray",
-    locationId: "vesperfall",
+    locationSlug: "vesperfall",
     name: "First Foray",
     slug: "first-foray",
     description: "Complete a patrol beyond the settlement walls.",
@@ -168,7 +336,7 @@ const quests: Prisma.QuestTemplateCreateManyInput[] = [
   },
   {
     id: "wolf-hunter",
-    locationId: "vesperfall",
+    locationSlug: "vesperfall",
     name: "Wolf Hunter",
     slug: "wolf-hunter",
     description: "Defeat an ash-corrupted wolf.",
@@ -183,7 +351,7 @@ const quests: Prisma.QuestTemplateCreateManyInput[] = [
   },
   {
     id: "recover-the-blade",
-    locationId: "vesperfall",
+    locationSlug: "vesperfall",
     name: "Recover the Blade",
     slug: "recover-the-blade",
     description: "Acquire an Iron Sword from a local reward source.",
@@ -196,6 +364,26 @@ const quests: Prisma.QuestTemplateCreateManyInput[] = [
     rewards: { xp: 30, gold: 15, items: [] },
     isActive: true,
   },
+  {
+    id: "travel-mirewatch",
+    locationSlug: "vesperfall",
+    name: "The Mirewatch Road",
+    slug: "travel-mirewatch",
+    description: "Prove the road to Mirewatch is safe enough to travel.",
+    prerequisiteIds: ["first-foray"],
+    enemyTemplateId: "corrupted-wolf",
+    encounterLevel: 8,
+    durationSeconds: 60,
+    requiredLevel: 8,
+    objectives: [{
+      type: "ENEMY_DEFEATED",
+      targetId: "corrupted-wolf",
+      targetCount: 1,
+      label: "Defeat an ash-corrupted wolf",
+    }],
+    rewards: { xp: 0, gold: 0, items: [] },
+    isActive: true,
+  },
 ];
 
 async function main() {
@@ -206,6 +394,7 @@ async function main() {
         slug: template.slug,
         name: template.name,
         description: template.description,
+        imagePath: template.imagePath,
         category: template.category,
         type: template.type,
         behavior: template.behavior,
@@ -227,8 +416,49 @@ async function main() {
     })),
   });
   await prisma.enemyTemplate.createMany({ skipDuplicates: true, data: enemies });
-  await prisma.expeditionTemplate.createMany({ skipDuplicates: true, data: expeditions });
-  await prisma.questTemplate.createMany({ skipDuplicates: true, data: quests });
+  await prisma.itemTemplate.updateMany({
+    where: { slug: "iron-sword" },
+    data: { imagePath: "/assets/weapons/sword0.png" },
+  });
+  await prisma.enemyTemplate.updateMany({
+    where: { slug: { in: ["corrupted-wolf", "alpha-wolf"] } },
+    data: { imagePath: "/assets/enemies/wolf.jpeg" },
+  });
+  const locationIds = new Map<string, string>();
+  for (const location of locations) {
+    const persisted = await prisma.location.upsert({
+      where: { slug: location.slug },
+      create: location,
+      update: {
+        name: location.name,
+        description: location.description,
+        minLevel: location.minLevel,
+        unlockRules: location.unlockRules,
+        isActive: location.isActive,
+      },
+      select: { id: true },
+    });
+    locationIds.set(location.slug, persisted.id);
+  }
+  for (const expedition of expeditions) {
+    const { locationSlug, ...template } = expedition;
+    const locationId = locationIds.get(locationSlug);
+    if (!locationId) throw new Error(`Missing seed location: ${locationSlug}`);
+    const data = { ...template, locationId };
+    await prisma.expeditionTemplate.upsert({
+      where: { slug: expedition.slug },
+      create: data,
+      update: data,
+    });
+  }
+  await prisma.questTemplate.createMany({
+    skipDuplicates: true,
+    data: quests.map(({ locationSlug, ...quest }) => {
+      const locationId = locationIds.get(locationSlug);
+      if (!locationId) throw new Error(`Missing seed location: ${locationSlug}`);
+      return { ...quest, locationId };
+    }),
+  });
 }
 
 main()

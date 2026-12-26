@@ -5,7 +5,10 @@ import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode"
 import { calculateDerivedStats } from "@/features/characters/domain/derived-stats";
 import { getDemoInventory } from "@/features/items/infrastructure/demo-item-store";
 import { getDemoTemplate } from "@/features/items/infrastructure/demo-catalog";
+import { readCharacterAppearance } from "@/features/characters/domain/appearance";
+import type { CharacterRace } from "@/features/characters/domain/races";
 import type { CombatSnapshot } from "../domain/types";
+import type { EnemySnapshot } from "@/features/enemies/domain/types";
 
 type CombatCharacter = {
   id: string;
@@ -16,6 +19,8 @@ type CombatCharacter = {
   intelligence: number;
   endurance: number;
   luck: number;
+  race: CharacterRace;
+  appearance: unknown;
 };
 
 const affixSchema = z.object({
@@ -87,6 +92,11 @@ function demoSnapshot(character: CombatCharacter): CombatSnapshot {
     intelligence: character.intelligence,
     endurance: character.endurance,
     luck: character.luck,
+    visuals: {
+      kind: "PLAYER",
+      race: character.race,
+      appearance: readCharacterAppearance(character.appearance, character.race),
+    },
     weapon: template && weaponItem ? {
       templateId: template.id,
       name: template.name,
@@ -94,6 +104,7 @@ function demoSnapshot(character: CombatCharacter): CombatSnapshot {
       primaryAttribute: template.primaryAttribute ?? "strength",
       minDamage: template.minDamage ?? 1,
       maxDamage: template.maxDamage ?? 1,
+      imagePath: template.imagePath ?? null,
     } : null,
     armor: flat("armor"),
     magicalDefense: flat("magicalDefense"),
@@ -132,6 +143,11 @@ export async function buildCombatSnapshot(
     maximumHp: derived.maximumHp,
     remainingHp: derived.maximumHp,
     ...attributes,
+    visuals: {
+      kind: "PLAYER",
+      race: character.race,
+      appearance: readCharacterAppearance(character.appearance, character.race),
+    },
     weapon: weaponRow && weaponTemplate ? {
       templateId: weaponTemplate.id,
       name: weaponTemplate.name,
@@ -141,6 +157,7 @@ export async function buildCombatSnapshot(
         : "strength",
       minDamage: Math.max(1, (weaponTemplate.minDamage ?? 1) + weaponDamage),
       maxDamage: Math.max(1, (weaponTemplate.maxDamage ?? 1) + weaponDamage),
+      imagePath: weaponTemplate.imagePath ?? null,
     } : null,
     armor: equipmentValue(items, "armor"),
     magicalDefense: equipmentValue(items, "magicalDefense"),
@@ -150,5 +167,50 @@ export async function buildCombatSnapshot(
     damageMitigation: equipmentValue(items, "damageMitigation", derived.damageMitigation),
     physicalArmorPenetration: equipmentValue(items, "physicalArmorPenetration", derived.physicalArmorPenetration),
     magicalDefensePenetration: equipmentValue(items, "magicalDefensePenetration", derived.magicalDefensePenetration),
+  };
+}
+
+export function toEnemyCombatSnapshot(snapshot: EnemySnapshot, combatantId: string): CombatSnapshot {
+  return {
+    id: combatantId,
+    name: snapshot.name,
+    maximumHp: snapshot.stats.maxHp,
+    remainingHp: snapshot.stats.maxHp,
+    strength: 10,
+    agility: 10,
+    intelligence: 10,
+    endurance: 10,
+    luck: 10,
+    weapon: null,
+    visuals: {
+      kind: "ENEMY",
+      imagePath: snapshot.imagePath ?? null,
+      weaponImagePath: snapshot.weaponImagePath ?? null,
+      archetype: snapshot.archetype,
+    },
+    directAttack: {
+      attackType: snapshot.stats.attackType,
+      minDamage: snapshot.stats.minDamage,
+      maxDamage: snapshot.stats.maxDamage,
+    },
+    enemyMetadata: {
+      templateId: snapshot.templateId,
+      templateVersion: snapshot.templateVersion,
+      generatorVersion: snapshot.generatorVersion,
+      encounterLevel: snapshot.encounterLevel,
+      rank: snapshot.rank,
+      archetype: snapshot.archetype,
+      generationSeed: snapshot.generationSeed,
+    },
+    abilities: snapshot.abilities ?? [],
+    bossPhases: snapshot.bossPhases ?? [],
+    armor: snapshot.stats.armor,
+    magicalDefense: snapshot.stats.magicalDefense,
+    evadeChance: snapshot.stats.evadeChance,
+    criticalChance: snapshot.stats.criticalChance,
+    criticalDamageMultiplier: snapshot.stats.criticalDamageMultiplier,
+    damageMitigation: snapshot.stats.damageMitigation,
+    physicalArmorPenetration: 0,
+    magicalDefensePenetration: 0,
   };
 }

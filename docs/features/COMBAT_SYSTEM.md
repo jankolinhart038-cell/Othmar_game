@@ -30,6 +30,14 @@ Combat records store status, seed, snapshots, final states and structured combat
 
 Combat snapshots support backward-compatible direct enemy attacks. Enemy combat uses `directAttack`, while player combat continues to use equipped weapon instances.
 
-## Not implemented
+## Shared report playback
 
-Skills, abilities, status effects, rewards, enemy catalog, dungeon and PvP presentation.
+The Journal uses one `CombatPlayback` component for persisted expedition (normal and elite) and boss reports. It starts from each report's initial snapshots and applies each stored event in array order; it reads recorded HP values and never invokes the combat engine or changes reward state. Each expedition encounter has its own report and playback link, including encounters resolved while the player was offline.
+
+Playback starts automatically at 1×. Events are spaced 900 ms apart at 1× and 450 ms at 2×. Attack lunge and weapon swing animations use 430 ms at 1× and 215 ms at 2×; attack hit numbers apply after 280 ms or 140 ms. Ability and status indicators appear after 220 ms or 110 ms. Impacts use a 280 ms hit flash and an 80 ms hit-stop. Status ticks do not animate a normal weapon attack. `prefers-reduced-motion` disables the visual animations.
+
+Player appearance and equipped weapon image paths, plus optional enemy image and weapon paths, are copied into combat snapshots so saved reports retain fight-time visuals. The seeded Iron Sword uses `/assets/weapons/sword0.png`; the Corrupted and Alpha Wolves use `/assets/enemies/wolf.jpeg`. Enemy artwork paths are optional local `/assets/` paths; missing artwork falls back to the existing placeholder.
+
+## Future entry points
+
+Dungeons and PvP do not currently have reward-bearing entry flows. They can reuse the playback component by supplying persisted combat snapshots and an ordered combat log.

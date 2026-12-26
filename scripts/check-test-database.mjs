@@ -2,12 +2,13 @@ import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { assertSafeTestTarget } from "./database-target-safety.mjs";
+import { loadEnvFile } from "./local-env.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const testEnvFile = `${root}\\.env.test.local`;
 
 if (!process.env.TEST_DATABASE_URL && existsSync(testEnvFile)) {
-  process.loadEnvFile(testEnvFile);
+  loadEnvFile(testEnvFile);
 }
 
 let testUrl;
@@ -50,6 +51,7 @@ const tests = spawnSync(process.execPath, [
   "src/features/items/infrastructure/prisma-item-repository.integration.test.ts",
   "src/features/characters/application/character-appearance.integration.test.ts",
   "src/features/activities/application/activities.integration.test.ts",
+  "src/features/combat/application/boss-service.integration.test.ts",
 ], {
   cwd: root,
   env: environment,

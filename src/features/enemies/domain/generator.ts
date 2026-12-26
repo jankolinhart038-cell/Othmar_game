@@ -116,10 +116,14 @@ export function generateEnemySnapshot(
     name: template.name,
     rank: template.rank,
     archetype: template.archetype,
+    imagePath: template.imagePath ?? null,
+    weaponImagePath: template.weaponImagePath ?? null,
     encounterLevel,
     stats,
     xpReward: rewards.xpReward,
     goldReward: rewards.goldReward,
     generationSeed,
+    abilities: template.abilities ?? [],
+    bossPhases: template.bossPhases ?? [],
   };
 }

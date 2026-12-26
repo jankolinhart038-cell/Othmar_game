@@ -1,18 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ItemArtwork } from "@/components/items/item-artwork";
-
-type ExpeditionEnemy = {
-  id: string;
-  slug: string;
-  name: string;
-  rank: string;
-  minLevel: number;
-  maxLevel: number;
-  image?: string;
-};
 
 type ExpeditionView = {
   id: string;
@@ -20,27 +10,40 @@ type ExpeditionView = {
   name: string;
   description: string;
   location: { id: string; name: string };
+  difficulty: "EASY" | "NORMAL" | "HARD" | "VERY_HARD";
+  difficultyOptions: Array<{
+    difficulty: "EASY" | "NORMAL" | "HARD" | "VERY_HARD";
+    rankProfile: { NORMAL: number; ELITE: number };
+    estimatedDurationSeconds: number;
+    estimatedXp: number;
+    estimatedGold: number;
+    enemyLevel: number;
+    enemyLevelOffset: number;
+    enemyStrengthMultiplier: number;
+    durationMultiplier: number;
+    rewardMultiplier: number;
+    lootChanceMultiplier: number;
+    maxItemDropsPerEncounter: number;
+    possibleLoot: Array<{ name: string; rarity: string; chance: number }>;
+  }>;
+  recommendedLevel: number;
   minLevel: number;
   maxLevel: number;
+  enemyMinLevel: number;
+  enemyMaxLevel: number;
   encounterCount: number;
-  encounterIntervalSeconds: number;
-  enemies: ExpeditionEnemy[];
-  rewards: {
-    xpPerEnemy: number;
-    goldPerEnemy: number;
-    itemDrops: Array<{ templateId: string; rarity: string; quantity: number; chance: number }>;
-  };
-  completionBonus: {
-    xp: number;
-    gold: number;
-    items: Array<{ templateId: string; rarity: string; quantity: number }>;
-  };
+  rankProfile: { NORMAL: number; ELITE: number };
+  estimatedDurationSeconds: number;
+  estimatedXp: number;
+  estimatedGold: number;
+  possibleLoot: Array<{ name: string; rarity: string }>;
 };
 
 type QueueEntry = {
   id: string;
   activityType: "QUEST" | "EXPEDITION";
   activityId: string;
+  difficulty?: "EASY" | "NORMAL" | "HARD" | "VERY_HARD";
   name: string;
   position: number;
   status: string;
@@ -52,6 +55,8 @@ type QueueEntry = {
   endsAt: string | null;
   currentEncounterIndex: number;
   encounterCount: number | null;
+  combatReportIds: string[];
+  pendingItemCount: number;
   rewardSummary: {
     xp: number;
     gold: number;
@@ -89,12 +94,15 @@ function formatRemainingSeconds(targetIso: string | null, nowMs: number) {
 export default function ExpeditionsPage() {
   const router = useRouter();
   const [expeditions, setExpeditions] = useState<ExpeditionView[]>([]);
+  const [difficultyByOffer, setDifficultyByOffer] = useState<Record<string, ExpeditionView["difficulty"]>>({});
   const [queue, setQueue] = useState<QueueEntry[]>([]);
   const [report, setReport] = useState<CombatReport | null>(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [loading, setLoading] = useState(true);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
+  const [offerExpiresAt, setOfferExpiresAt] = useState<string | null>(null);
+  const [characterLevel, setCharacterLevel] = useState(1);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const resolvingRef = useRef(false);
 
@@ -104,6 +112,8 @@ export default function ExpeditionsPage() {
       const body = await response.json();
       if (response.ok) {
         setExpeditions(body.available?.expeditions ?? []);
+        setOfferExpiresAt(body.available?.offerExpiresAt ?? null);
+        setCharacterLevel(body.available?.characterLevel ?? 1);
         setQueue(body.queue ?? []);
       } else {
         setError(body.message ?? "Activities could not be loaded.");
@@ -132,13 +142,14 @@ export default function ExpeditionsPage() {
       const body = await response.json();
       if (response.ok && body.queue) {
         setQueue(body.queue);
+        router.refresh();
       }
     } catch {
       // Ignore transient background poll errors; manual refresh/resolve still works.
     } finally {
       resolvingRef.current = false;
     }
-  }, []);
+  }, [router]);
 
   const hasActiveExpedition = queue.some((entry) => entry.status === "ACTIVE");
 
@@ -160,7 +171,7 @@ export default function ExpeditionsPage() {
     return () => window.clearInterval(interval);
   }, [hasActiveExpedition, queue, resolveDue]);
 
-  async function scheduleExpedition(activityId: string) {
+  async function scheduleExpedition(activityId: string, difficulty: ExpeditionView["difficulty"]) {
     if (pendingAction) return;
     setPendingAction(`schedule:${activityId}`);
     setError("");
@@ -169,7 +180,7 @@ export default function ExpeditionsPage() {
       const response = await fetch("/api/activities", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "schedule", activityType: "EXPEDITION", activityId }),
+        body: JSON.stringify({ action: "schedule", activityType: "EXPEDITION", activityId, difficulty }),
       });
       const body = await response.json();
       if (response.ok) {
@@ -177,6 +188,31 @@ export default function ExpeditionsPage() {
         setSuccess("Expedition started.");
       } else {
         setError(body.message ?? "Could not start expedition.");
+      }
+    } catch {
+      setError("Could not connect to the activity service.");
+    } finally {
+      setPendingAction(null);
+    }
+  }
+
+  async function retryExpedition(expeditionId: string) {
+    if (pendingAction) return;
+    setPendingAction(`retry:${expeditionId}`);
+    setError("");
+    setSuccess("");
+    try {
+      const response = await fetch("/api/activities", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "retry", expeditionId }),
+      });
+      const body = await response.json();
+      if (response.ok) {
+        setQueue(body.queue ?? []);
+        setSuccess("A new expedition lineup has been queued.");
+      } else {
+        setError(body.message ?? "Could not retry expedition.");
       }
     } catch {
       setError("Could not connect to the activity service.");
@@ -223,7 +259,9 @@ export default function ExpeditionsPage() {
       });
       const body = await response.json();
       if (response.ok) {
-        setSuccess(`Claimed ${body.reward?.xp ?? 0} XP and ${body.reward?.gold ?? 0} gold.`);
+        setSuccess(body.reward?.items?.length
+          ? `Moved ${body.reward.items.length} stored item(s) into your inventory.`
+          : `Claimed ${body.reward?.xp ?? 0} XP and ${body.reward?.gold ?? 0} gold.`);
         await load();
         router.refresh();
       } else {
@@ -277,6 +315,11 @@ export default function ExpeditionsPage() {
       {loading && <p>Loading expeditions...</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
       {success && <p className="status-message" role="status">{success}</p>}
+      {offerExpiresAt && (
+        <p className="muted">
+          Offers expire {new Date(offerExpiresAt).toLocaleString()} (server time).
+        </p>
+      )}
 
       <div className="activity-layout">
         <section>
@@ -288,8 +331,11 @@ export default function ExpeditionsPage() {
           ) : (
             <div className="shop-grid">
               {expeditions.map((expedition) => {
-                const totalDuration = expedition.encounterCount * expedition.encounterIntervalSeconds;
                 const isBusy = pendingAction === `schedule:${expedition.id}`;
+                const selectedDifficulty = difficultyByOffer[expedition.id] ?? "NORMAL";
+                const selectedProfile = expedition.difficultyOptions.find(
+                  (option) => option.difficulty === selectedDifficulty,
+                ) ?? expedition.difficultyOptions.find((option) => option.difficulty === "NORMAL");
                 return (
                   <article
                     className="panel"
@@ -301,40 +347,64 @@ export default function ExpeditionsPage() {
                     </p>
                     <h3>{expedition.name}</h3>
                     <p>{expedition.description}</p>
-                    <p className="muted">
-                      {expedition.encounterCount} encounters · {totalDuration}s total ({expedition.encounterIntervalSeconds}s each)
-                    </p>
-
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", margin: "0.75rem 0" }}>
-                      {expedition.enemies.map((enemy) => (
-                        <div
-                          key={enemy.id}
-                          style={{ display: "flex", alignItems: "center", gap: "0.45rem" }}
-                        >
-                          <ItemArtwork
-                            src={enemy.image ?? "/assets/placeholder.png"}
-                            alt={enemy.name}
-                            size={36}
-                          />
-                          <span>
-                            {enemy.name} ({enemy.rank})
-                          </span>
-                        </div>
+                    <label htmlFor={`difficulty-${expedition.id}`}>Difficulty</label>
+                    <select
+                      id={`difficulty-${expedition.id}`}
+                      aria-label={`Difficulty for ${expedition.name}`}
+                      value={selectedDifficulty}
+                      onChange={(event) => {
+                        const selected = expedition.difficultyOptions.find(
+                          (option) => option.difficulty === event.target.value,
+                        );
+                        if (selected) {
+                          setDifficultyByOffer((current) => ({
+                            ...current,
+                            [expedition.id]: selected.difficulty,
+                          }));
+                        }
+                      }}
+                    >
+                      {expedition.difficultyOptions.map((option) => (
+                        <option key={option.difficulty} value={option.difficulty}>
+                          {option.difficulty.replace("_", " ")}
+                        </option>
                       ))}
-                    </div>
-
-                    <p>
-                      Per enemy: {expedition.rewards.xpPerEnemy} XP / {expedition.rewards.goldPerEnemy} gold
-                      <br />
-                      Completion bonus: {expedition.completionBonus.xp} XP / {expedition.completionBonus.gold} gold
+                    </select>
+                    <p className="muted">
+                      Recommended level {expedition.recommendedLevel}
                     </p>
-
-                    {expedition.rewards.itemDrops.length > 0 && (
+                    <p className="muted">
+                      {expedition.encounterCount} encounters · enemies approximately level {expedition.enemyMinLevel}–{expedition.enemyMaxLevel}
+                    </p>
+                    <p className="muted">
+                      Selected difficulty: enemy level {selectedProfile?.enemyLevel} ({(selectedProfile?.enemyLevelOffset ?? 0) >= 0 ? "+" : ""}
+                      {selectedProfile?.enemyLevelOffset ?? 0} offset) · enemy strength ×{selectedProfile?.enemyStrengthMultiplier}
+                      · reward ×{selectedProfile?.rewardMultiplier} · timing ×{selectedProfile?.durationMultiplier}
+                    </p>
+                    <p className="muted">
+                      Approximate profile: Normal ~{selectedProfile?.rankProfile.NORMAL.toFixed(1)} · Elite ~{selectedProfile?.rankProfile.ELITE.toFixed(1)}
+                    </p>
+                    <p className="muted">
+                      Approximate rewards: {selectedProfile?.estimatedXp} XP · {selectedProfile?.estimatedGold} gold · approximately {selectedProfile?.estimatedDurationSeconds}s
+                    </p>
+                    {selectedProfile && selectedProfile.possibleLoot.length > 0 && (
                       <p className="muted">
-                        Drops:{" "}
-                        {expedition.rewards.itemDrops
-                          .map((drop) => `${drop.templateId} (${Math.round(drop.chance * 100)}%)`)
-                          .join(", ")}
+                        Possible loot: {selectedProfile.possibleLoot.map((item) =>
+                          `${item.rarity} ${item.name} (${Math.round(item.chance * 100)}% chance)`,
+                        ).join(", ")} · up to {selectedProfile.maxItemDropsPerEncounter} item drop(s) per encounter
+                      </p>
+                    )}
+                    <p className="muted">
+                      Difficulty modifiers: {Math.round((selectedProfile?.lootChanceMultiplier ?? 1) * 100)}% loot chance.
+                    </p>
+                    {characterLevel < expedition.recommendedLevel && (
+                      <p className="muted">
+                        Your level is below the recommended level. This expedition may be difficult.
+                      </p>
+                    )}
+                    {characterLevel > expedition.recommendedLevel && (
+                      <p className="muted">
+                        Your level is above the recommended level.
                       </p>
                     )}
 
@@ -342,7 +412,7 @@ export default function ExpeditionsPage() {
                       className="button-primary"
                       type="button"
                       disabled={isBusy || pendingAction !== null}
-                      onClick={() => void scheduleExpedition(expedition.id)}
+                      onClick={() => void scheduleExpedition(expedition.id, selectedDifficulty)}
                     >
                       {isBusy ? "Starting..." : "Start Expedition"}
                     </button>
@@ -371,6 +441,7 @@ export default function ExpeditionsPage() {
               <p>
                 Earned: <strong>{report.xpEarned} XP</strong> · <strong>{report.goldEarned} gold</strong>
               </p>
+              <p className="muted">XP and gold were credited after each encounter.</p>
               {report.storedItemRewards.length > 0 && (
                 <p>
                   Items:{" "}
@@ -393,6 +464,9 @@ export default function ExpeditionsPage() {
                         Result: <strong>{combat.status}</strong> in {combat.totalTurns} turns · Remaining HP:{" "}
                         {playerEnd?.remainingHp ?? 0} / {playerStart?.maximumHp ?? 0}
                       </div>
+                      <Link href={`/journal/${encodeURIComponent(combat.combatId)}`}>
+                        Watch Encounter {index + 1} Playback
+                      </Link>
                     </li>
                   );
                 })}
@@ -413,14 +487,12 @@ export default function ExpeditionsPage() {
                 const isClaiming = pendingAction === `claim:${entry.resultId}`;
                 const isCancelling = pendingAction === `cancel:${entry.id}`;
                 const isLoadingReport = pendingAction === `report:${entry.resultId}`;
+                const isRetrying = pendingAction === `retry:${entry.resultId}`;
                 const hasClaimableReward =
                   (entry.status === "COMPLETED" || entry.status === "FAILED") &&
                   entry.resultId &&
                   !entry.rewardClaimed &&
-                  entry.rewardSummary &&
-                  (entry.rewardSummary.xp > 0 ||
-                    entry.rewardSummary.gold > 0 ||
-                    entry.rewardSummary.items.length > 0);
+                  entry.pendingItemCount > 0;
 
                 return (
                   <li key={entry.id} data-testid={`queue-entry-${entry.id}`}>
@@ -432,7 +504,7 @@ export default function ExpeditionsPage() {
                       <>
                         {entry.encounterCount !== null && (
                           <small>
-                            Encounter: {entry.currentEncounterIndex} / {entry.encounterCount}
+                            Encounter: {Math.min(entry.currentEncounterIndex + 1, entry.encounterCount)} / {entry.encounterCount}
                           </small>
                         )}
                         {remainingNext !== null && (
@@ -449,6 +521,19 @@ export default function ExpeditionsPage() {
                         >
                           Resolve Now
                         </button>
+                        {entry.combatReportIds.map((combatId, index) => (
+                          <Link key={combatId} href={`/journal/${encodeURIComponent(combatId)}`}>
+                            View Encounter {index + 1} Report
+                          </Link>
+                        ))}
+                        {entry.rewardSummary && (
+                          <small>
+                            Credited so far: {entry.rewardSummary.xp} XP · {entry.rewardSummary.gold} gold
+                            {entry.pendingItemCount > 0
+                              ? ` · ${entry.pendingItemCount} item(s) in central storage`
+                              : ""}
+                          </small>
+                        )}
                       </>
                     )}
 
@@ -466,9 +551,9 @@ export default function ExpeditionsPage() {
                       <>
                         {entry.rewardSummary && (
                           <small>
-                            Reward: {entry.rewardSummary.xp} XP · {entry.rewardSummary.gold} gold
-                            {entry.rewardSummary.items.length > 0
-                              ? ` · ${entry.rewardSummary.items.length} item(s)`
+                            Credited: {entry.rewardSummary.xp} XP · {entry.rewardSummary.gold} gold
+                            {entry.pendingItemCount > 0
+                              ? ` · ${entry.pendingItemCount} item(s) in central storage`
                               : ""}
                           </small>
                         )}
@@ -490,9 +575,23 @@ export default function ExpeditionsPage() {
                               {isClaiming ? "Claiming..." : "Claim Reward"}
                             </button>
                           ) : (
-                            <small>Reward Claimed</small>
+                            <small>{entry.pendingItemCount > 0 ? "Reward Claimed" : "Items delivered or none pending"}</small>
+                          )}
+                          {entry.status === "FAILED" && entry.activityType === "EXPEDITION" && (
+                            <button
+                              type="button"
+                              disabled={isRetrying || pendingAction !== null}
+                              onClick={() => void retryExpedition(entry.resultId!)}
+                            >
+                              {isRetrying ? "Queuing..." : "Retry"}
+                            </button>
                           )}
                         </div>
+                        {entry.combatReportIds.map((combatId, index) => (
+                          <Link key={combatId} href={`/journal/${encodeURIComponent(combatId)}`}>
+                            View Encounter {index + 1} Report
+                          </Link>
+                        ))}
                       </>
                     )}
                   </li>

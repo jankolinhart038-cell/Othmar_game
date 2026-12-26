@@ -8,6 +8,7 @@ import {
   getAvailableActivities,
   getLocations,
   reorderActivityQueue,
+  retryExpeditionActivity,
   resolveDueActivities,
   scheduleActivity,
   updateHealingThreshold,
@@ -42,6 +43,9 @@ export async function POST(request: Request) {
     const body = await request.json() as { action: string; entryId?: string; activityId?: string } & Record<string, unknown>;
     if (body.action === "schedule") {
       return NextResponse.json({ queue: await scheduleActivity(body) });
+    }
+    if (body.action === "retry") {
+      return NextResponse.json({ queue: await retryExpeditionActivity(body) });
     }
     if (body.action === "cancel") {
       return NextResponse.json({ queue: await cancelQueuedActivity(body.entryId!) });

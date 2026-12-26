@@ -1,7 +1,8 @@
+import { z } from "zod";
 import { prisma } from "@/infrastructure/database/client";
 import { getSession } from "@/infrastructure/auth/session";
 import { AppError } from "@/shared/errors/app-error";
-import { enemyTemplateSchema } from "../domain/validation";
+import { bossPhaseSchema, enemyAbilitySchema, enemyTemplateSchema } from "../domain/validation";
 import { generateEnemySnapshot } from "../domain/generator";
 import type { EnemyTemplate } from "../domain/types";
 import { DEMO_ENEMY_TEMPLATES, findDemoEnemyTemplate } from "../infrastructure/demo-enemy-store";
@@ -11,17 +12,27 @@ function usesDemoEnemies() {
   return usesDemoPersistence();
 }
 
-function templateFromPrisma(record: {
+export function templateFromPrisma(record: {
   id: string; name: string; slug: string; description: string;
+  imagePath: string | null; weaponImagePath: string | null;
   rank: "NORMAL"|"ELITE"|"BOSS"; archetype: "BEAST"|"WARRIOR"|"TANK"|"ASSASSIN"|"MAGE"|"GUARDIAN"|"BALANCED";
   attackType: "PHYSICAL"|"MAGICAL"; minLevel: number; maxLevel: number;
   statOverrides: unknown; rewardOverrides: unknown; difficulty: number; isActive: boolean; version: number;
+  abilities: unknown; bossPhases: unknown; locationSlug: string | null;
+  isStoryBoss: boolean; failureCooldownSeconds: number;
 }): EnemyTemplate {
+  const abilities = z.array(enemyAbilitySchema).safeParse(record.abilities);
+  const bossPhases = z.array(bossPhaseSchema).safeParse(record.bossPhases);
+  if (!abilities.success || !bossPhases.success) {
+    throw new AppError("Enemy combat configuration is invalid.", "INVALID_ENEMY_CONFIGURATION", 500);
+  }
   return {
     id: record.id,
     name: record.name,
     slug: record.slug,
     description: record.description,
+    imagePath: record.imagePath,
+    weaponImagePath: record.weaponImagePath,
     rank: record.rank,
     archetype: record.archetype,
     attackType: record.attackType,
@@ -29,6 +40,11 @@ function templateFromPrisma(record: {
     maxLevel: record.maxLevel,
     statOverrides: record.statOverrides as EnemyTemplate["statOverrides"],
     rewardOverrides: record.rewardOverrides as EnemyTemplate["rewardOverrides"],
+    abilities: abilities.data,
+    bossPhases: bossPhases.data,
+    locationSlug: record.locationSlug,
+    isStoryBoss: record.isStoryBoss,
+    failureCooldownSeconds: record.failureCooldownSeconds,
     difficulty: record.difficulty,
     isActive: record.isActive,
     version: record.version,
@@ -74,6 +90,8 @@ export async function createEnemyTemplate(input: unknown) {
         ...data,
         statOverrides: data.statOverrides,
         rewardOverrides: data.rewardOverrides,
+        abilities: data.abilities,
+        bossPhases: data.bossPhases,
       },
     });
     await prisma.enemyTemplateEvent.create({
@@ -98,6 +116,8 @@ export async function updateEnemyTemplate(id: string, input: unknown) {
       ...data,
       statOverrides: data.statOverrides,
       rewardOverrides: data.rewardOverrides,
+      abilities: data.abilities,
+      bossPhases: data.bossPhases,
       version: { increment: 1 },
     },
   });

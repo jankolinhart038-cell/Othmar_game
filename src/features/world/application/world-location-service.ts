@@ -1,17 +1,29 @@
 import { getCharacter } from "@/features/characters/application/character-service";
 import { hasCompletedQuestForCharacter } from "@/features/activities/application/activity-service";
+import { prisma } from "@/infrastructure/database/client";
+import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode";
 import { AppError } from "@/shared/errors/app-error";
 import { WORLD_LOCATIONS, type LocationState, type WorldLocation } from "../domain/location-registry";
 
 export type WorldLocationView = WorldLocation & {
   state: LocationState;
   unlocked: boolean;
+  isCurrent: boolean;
   requirementStatus: { type: "MIN_LEVEL" | "QUEST_COMPLETED"; label: string; satisfied: boolean }[];
 };
 
 export async function evaluateLocation(location: WorldLocation): Promise<WorldLocationView> {
   const character = await getCharacter();
   if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+  const persistedCharacter = usesDemoPersistence()
+    ? null
+    : await prisma.character.findUnique({
+        where: { id: character.id },
+        select: { currentLocationSlug: true },
+      });
+  if (!usesDemoPersistence() && !persistedCharacter) {
+    throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+  }
   const completed = (questId: string) => hasCompletedQuestForCharacter(character.id, questId);
 
   const requirementStatus = await Promise.all(location.requirements.map(async (requirement) => {
@@ -35,7 +47,26 @@ export async function evaluateLocation(location: WorldLocation): Promise<WorldLo
   if (sagaCompleted && location.id === "othmars-spire") state = "completed";
   if (location.id === "voidreach" && sagaCompleted) state = unlocked ? "completed" : "locked";
 
-  return { ...location, state, unlocked, requirementStatus };
+  return {
+    ...location,
+    state,
+    unlocked,
+    isCurrent: persistedCharacter?.currentLocationSlug === location.id,
+    requirementStatus,
+  };
+}
+
+export async function recordLocationVisit(slug: string) {
+  if (usesDemoPersistence()) {
+    throw new AppError("Persistent game storage is required to enter a location.", "PERSISTENCE_REQUIRED", 503);
+  }
+  const character = await getCharacter();
+  if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+  const updated = await prisma.character.updateMany({
+    where: { id: character.id },
+    data: { currentLocationSlug: slug },
+  });
+  if (updated.count !== 1) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
 }
 
 export async function getWorldLocations(): Promise<WorldLocationView[]> {

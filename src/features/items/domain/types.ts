@@ -20,6 +20,7 @@ export type ItemTemplate = {
   slug: string;
   name: string;
   description: string;
+  imagePath?: string | null;
   category: ItemCategory;
   type: string;
   behavior: ItemBehavior;

@@ -4,6 +4,7 @@ export const DEMO_ENEMY_TEMPLATES: EnemyTemplate[] = [
   {
     id: "corrupted-wolf", name: "Corrupted Wolf", slug: "corrupted-wolf",
     description: "A gaunt beast marked by the ash.",
+    imagePath: "/assets/enemies/wolf.jpeg",
     rank: "NORMAL", archetype: "BEAST", attackType: "PHYSICAL",
     minLevel: 1, maxLevel: 30, statOverrides: {}, rewardOverrides: {},
     difficulty: 1, isActive: true, version: 1,
@@ -11,6 +12,7 @@ export const DEMO_ENEMY_TEMPLATES: EnemyTemplate[] = [
   {
     id: "alpha-wolf", name: "Alpha Wolf", slug: "alpha-wolf",
     description: "A powerful leader of the ash-stricken pack.",
+    imagePath: "/assets/enemies/wolf.jpeg",
     rank: "ELITE", archetype: "BEAST", attackType: "PHYSICAL",
     minLevel: 5, maxLevel: 50, statOverrides: {}, rewardOverrides: {},
     difficulty: 3, isActive: true, version: 1,

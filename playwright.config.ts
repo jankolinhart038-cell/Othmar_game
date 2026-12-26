@@ -10,7 +10,7 @@ export default defineConfig({
   workers: 1,
   reporter: "list",
   use: {
-    baseURL: "http://127.0.0.1:3000",
+    baseURL: "http://127.0.0.1:3001",
     trace: "on-first-retry",
   },
   projects: [
@@ -20,8 +20,8 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: "npm run start",
-    url: "http://127.0.0.1:3000/login",
+    command: "node scripts/run-test-command.mjs next start --port 3001",
+    url: "http://127.0.0.1:3001/login",
     reuseExistingServer: false,
     timeout: 60_000,
   },

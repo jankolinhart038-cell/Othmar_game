@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { assertSafeDevelopmentTarget } from "./database-target-safety.mjs";
+import { loadEnvFile } from "./local-env.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const commandEntries = {
@@ -20,7 +21,7 @@ if (!entry || args.length === 0) {
 
 try {
   if (!process.env.DATABASE_URL || !process.env.DIRECT_URL) {
-    process.loadEnvFile(`${root}\\.env.local`);
+    loadEnvFile(`${root}\\.env.local`);
   }
   assertSafeDevelopmentTarget(process.env);
 } catch (error) {

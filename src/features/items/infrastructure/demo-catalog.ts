@@ -3,6 +3,7 @@ import type { ItemTemplate } from "../domain/types";
 export const DEMO_TEMPLATES: ItemTemplate[] = [
   {
     id: "iron-sword", slug: "iron-sword", name: "Iron Sword", description: "A plain tempered sword.",
+    imagePath: "/assets/weapons/sword0.png",
     category: "WEAPON", type: "Sword", behavior: "EQUIPMENT", equipmentSlot: "WEAPON",
     handType: "ONE_HANDED", stackable: false, maxStackSize: 1, requiredLevel: 1,
     baseStats: { physicalDamage: 12 },

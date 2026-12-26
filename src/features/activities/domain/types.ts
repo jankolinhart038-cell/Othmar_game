@@ -1,11 +1,26 @@
+import type { CombatResult } from "@/features/combat/domain/types";
+
 export type ActivityType = "QUEST" | "EXPEDITION";
 export type ActivityStatus = "QUEUED" | "ACTIVE" | "COMPLETED" | "FAILED";
+export type ExpeditionDifficulty = "EASY" | "NORMAL" | "HARD" | "VERY_HARD";
+export type ExpeditionRank = "NORMAL" | "ELITE";
+export type ExpeditionDifficultyProfile = {
+  enemyLevelOffset: number;
+  enemyStrengthMultiplier: number;
+  rankWeightMultipliers: Record<ExpeditionRank, number>;
+  durationMultiplier: number;
+  rewardMultiplier: number;
+  lootChanceMultiplier: number;
+  completionBonusMultiplier: number;
+  maxItemDropsPerEncounter: number;
+};
 
 export type QueueEntry = {
   id: string;
   characterId: string;
   activityType: ActivityType;
   activityId: string;
+  difficulty?: ExpeditionDifficulty;
   position: number;
   status: ActivityStatus;
   scheduledAt: string;
@@ -32,14 +47,22 @@ export type ExpeditionTemplate = {
   locationId: string;
   name: string;
   description: string;
+  difficulty?: ExpeditionDifficulty;
+  difficultyProfiles?: Partial<Record<ExpeditionDifficulty, ExpeditionDifficultyProfile>>;
+  recommendedLevel?: number | null;
   minLevel: number;
   maxLevel: number;
+  enemyMinLevel?: number | null;
+  enemyMaxLevel?: number | null;
   encounterCount: number;
   encounterIntervalSeconds: number;
   allowedEnemyIds: string[];
   allowedRanks: ("NORMAL" | "ELITE")[];
   rankWeights: Record<"NORMAL" | "ELITE", number>;
   enemyLevelOffset: number;
+  encounterDurationByRank?: Partial<Record<"NORMAL" | "ELITE", number>>;
+  difficultyTimeMultiplier?: number;
+  completionBonusMultiplier?: number;
   rewards: ExpeditionRewards;
   completionBonus: QuestRewards;
 };
@@ -53,7 +76,7 @@ export type ActivityReport = {
   completedAt: string;
   xpEarned: number;
   goldEarned: number;
-  combatResults: unknown[];
+  combatResults: CombatResult[];
   storedItemRewards: unknown[];
   reason: string | null;
 };
@@ -84,6 +107,9 @@ export type QuestRewards = {
 
 export type ExpeditionItemDrop = QuestRewardItem & {
   chance: number;
+  rank?: "NORMAL" | "ELITE";
+  enemyTemplateId?: string;
+  difficulties?: ExpeditionDifficulty[];
 };
 
 export type ExpeditionRewards = {

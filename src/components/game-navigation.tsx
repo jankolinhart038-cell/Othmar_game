@@ -48,6 +48,12 @@ const navigationIcons: Record<(typeof gameNavigation)[number]["href"], ReactNode
       <path d="m3 7 2-2m16 2-2-2" />
     </>
   ),
+  "/bosses": (
+    <>
+      <path d="M12 3 15 8l6 1-4.5 4.5 1 6.5-5.5-3-5.5 3 1-6.5L3 9l6-1 3-5Z" />
+      <path d="M9 11h.01M15 11h.01M9 15h6" />
+    </>
+  ),
   "/quests": (
     <>
       <path d="M6 4h12v17H6zM9 8h6M9 12h6M9 16h4" />

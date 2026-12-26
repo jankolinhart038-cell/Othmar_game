@@ -17,6 +17,7 @@ type Location = {
   artwork: string | null;
   state: "locked" | "unlocked" | "current" | "completed";
   unlocked: boolean;
+  isCurrent: boolean;
   requirementStatus: RequirementStatus[];
 };
 
@@ -104,7 +105,7 @@ export default function WorldPage() {
               <div className="location-preview-shade" />
             </div>
             <div className="location-preview-panel">
-              <p className="eyebrow">{selected.state}</p>
+              <p className="eyebrow">{selected.isCurrent ? "Current Location" : selected.state}</p>
               <h2 id="location-preview-title">{selected.name}</h2>
               <p>{selected.lore}</p>
               <div className="requirement-list">

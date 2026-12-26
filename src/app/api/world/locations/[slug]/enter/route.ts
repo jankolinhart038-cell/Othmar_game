@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getWorldLocation } from "@/features/world/application/world-location-service";
+import { getWorldLocation, recordLocationVisit } from "@/features/world/application/world-location-service";
 import { AppError } from "@/shared/errors/app-error";
 
 export const instant = false;
@@ -14,6 +14,7 @@ export async function POST(_request: Request, context: { params: Promise<{ slug:
         { status: 403 },
       );
     }
+    await recordLocationVisit(location.id);
     return NextResponse.json({
       slug: location.id,
       navigationType: location.navigationType,

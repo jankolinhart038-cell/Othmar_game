@@ -1,22 +1,39 @@
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { getCharacter } from "@/features/characters/application/character-service";
-import { buildCombatSnapshot } from "@/features/combat/application/combat-snapshot";
+import { buildCombatSnapshot, toEnemyCombatSnapshot } from "@/features/combat/application/combat-snapshot";
 import type { CombatResult, CombatSnapshot } from "@/features/combat/domain/types";
 import { runCombat } from "@/features/combat/domain/engine";
 import { generateEnemyForEncounter } from "@/features/enemies/application/enemy-service";
 import type { EnemySnapshot } from "@/features/enemies/domain/types";
+import { bossPhaseSchema, enemyAbilitySchema } from "@/features/enemies/domain/validation";
 import { createSeededRandom, secureSeed } from "@/features/items/domain/rng";
 import { prisma } from "@/infrastructure/database/client";
 import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode";
 import { getSession } from "@/infrastructure/auth/session";
 import { AppError } from "@/shared/errors/app-error";
 import { reorderQueue, QueueLimitError, validateQueueLimit } from "../domain/queue";
-import type { ActivityReport, ActivityType, ExpeditionItemDrop } from "../domain/types";
+import {
+  EXPEDITION_DIFFICULTY_ORDER,
+  approximateRankProfile,
+  encounterDurationSeconds,
+  EXPEDITION_DIFFICULTY_PROFILES,
+  isExpeditionDifficulty,
+  failedEncounterXp,
+  modifiedRankWeights,
+  scaledCompletionBonus,
+  scaledEnemyStats,
+} from "../domain/expedition-rules";
+import type {
+  ActivityReport,
+  ActivityType,
+  ExpeditionDifficulty,
+  ExpeditionItemDrop,
+} from "../domain/types";
 import {
   claimActivityRewardStorage,
-  createActivityRewardStorage,
-  parseActivityRewards,
+  grantActivityXpAndGold,
+  storeExpeditionItems,
 } from "./activity-rewards";
 import {
   acceptQuest,
@@ -29,24 +46,36 @@ import {
 const scheduleSchema = z.object({
   activityType: z.enum(["QUEST", "EXPEDITION"]),
   activityId: z.string().min(1).max(100),
+  difficulty: z.enum(["EASY", "NORMAL", "HARD", "VERY_HARD"]).optional(),
 });
 const reorderSchema = z.object({ entryId: z.string().min(1), position: z.number().int().nonnegative() });
 const healingSchema = z.object({ thresholdPercent: z.number().min(0).max(1) });
 const cancelSchema = z.object({ entryId: z.string().min(1) });
 const questIdSchema = z.object({ questId: z.string().min(1).max(100) });
+const retryExpeditionSchema = z.object({ expeditionId: z.string().min(1).max(100) });
 
 const itemRewardSchema = z.object({
   templateId: z.string().min(1),
   rarity: z.enum(["COMMON", "UNCOMMON", "RARE", "EPIC", "LEGENDARY"]).default("COMMON"),
   quantity: z.number().int().min(1).max(20).default(1),
 });
+const expeditionRankSchema = z.enum(["NORMAL", "ELITE"]);
+const expeditionDifficultySchema = z.enum(["EASY", "NORMAL", "HARD", "VERY_HARD"]);
+const expeditionDropSchema = itemRewardSchema.extend({
+  chance: z.number().min(0).max(1),
+  rank: expeditionRankSchema.optional(),
+  enemyTemplateId: z.string().min(1).optional(),
+  difficulties: z.array(expeditionDifficultySchema).optional(),
+});
 const expeditionRewardsSchema = z.object({
   xpPerEnemy: z.number().int().nonnegative().default(0),
   goldPerEnemy: z.number().int().nonnegative().default(0),
-  itemDrops: z.array(itemRewardSchema.extend({
-    chance: z.number().min(0).max(1),
-  })).default([]),
+  itemDrops: z.array(expeditionDropSchema).default([]),
 });
+const enemyRewardOverridesSchema = z.object({
+  xpReward: z.number().int().nonnegative().optional(),
+  goldReward: z.number().int().nonnegative().optional(),
+}).passthrough();
 const rankSchema = z.enum(["NORMAL", "ELITE", "BOSS"]);
 const archetypeSchema = z.enum(["BEAST", "WARRIOR", "TANK", "ASSASSIN", "MAGE", "GUARDIAN", "BALANCED"]);
 const enemySnapshotSchema = z.object({
@@ -72,6 +101,22 @@ const enemySnapshotSchema = z.object({
   xpReward: z.number().int().nonnegative(),
   goldReward: z.number().int().nonnegative(),
   generationSeed: z.string(),
+  abilities: z.array(enemyAbilitySchema).default([]),
+  bossPhases: z.array(bossPhaseSchema).default([]),
+  imagePath: z.string().nullable().optional(),
+  weaponImagePath: z.string().nullable().optional(),
+});
+const characterAppearanceSchema = z.object({
+  version: z.literal(1),
+  headShape: z.enum(["balanced", "angular", "broad", "narrow"]),
+  eyeColor: z.enum(["ice-blue", "steel-grey", "muted-gold", "ember", "violet", "toxic-green", "crimson"]),
+  hairStyle: z.enum(["close-cropped", "braided", "long", "wild", "none"]),
+  facialHair: z.enum(["none", "short-beard", "full-beard", "braided-beard"]),
+  skinTone: z.enum(["pale-ash", "stone-grey", "cold-ivory", "ash-grey", "coal", "charred"]),
+  runePattern: z.enum(["sealed-band", "rune-lattice", "ward-mark", "fracture-veins", "root-vein", "torn-sigil"]),
+  runeColor: z.enum(["ice-blue", "steel", "muted-gold", "carmine", "violet", "ember-orange", "toxic-green"]),
+  boneGrowths: z.enum(["none", "brow-spurs", "cheek-spurs", "spine-crest"]),
+  scars: z.enum(["none", "single-scar", "battle-scars", "ritual-scars"]),
 });
 const combatSnapshotSchema = z.object({
   id: z.string(),
@@ -90,7 +135,21 @@ const combatSnapshotSchema = z.object({
     primaryAttribute: z.enum(["strength", "agility", "intelligence"]),
     minDamage: z.number(),
     maxDamage: z.number(),
+    imagePath: z.string().nullable().optional(),
   }).nullable(),
+  visuals: z.discriminatedUnion("kind", [
+    z.object({
+      kind: z.literal("PLAYER"),
+      race: z.enum(["VALKOR", "MORVATH"]),
+      appearance: characterAppearanceSchema,
+    }),
+    z.object({
+      kind: z.literal("ENEMY"),
+      imagePath: z.string().nullable(),
+      weaponImagePath: z.string().nullable(),
+      archetype: archetypeSchema,
+    }),
+  ]).optional(),
   directAttack: z.object({
     attackType: z.enum(["PHYSICAL", "MAGICAL"]),
     minDamage: z.number(),
@@ -105,6 +164,9 @@ const combatSnapshotSchema = z.object({
     archetype: archetypeSchema,
     generationSeed: z.string(),
   }).optional(),
+  abilities: z.array(enemyAbilitySchema).default([]),
+  bossPhases: z.array(bossPhaseSchema).default([]),
+  activePhaseId: z.string().optional(),
   armor: z.number(),
   magicalDefense: z.number(),
   evadeChance: z.number(),
@@ -124,27 +186,124 @@ const combatResultSchema = z.object({
   totalTurns: z.number().int(),
   initialCombatantSnapshots: z.tuple([combatSnapshotSchema, combatSnapshotSchema]),
   finalCombatantStates: z.tuple([combatSnapshotSchema, combatSnapshotSchema]),
-  combatLog: z.array(z.object({
-    turnNumber: z.number().int(),
-    attackerId: z.string(),
-    defenderId: z.string(),
-    actionType: z.enum(["HIT", "CRITICAL", "EVADE"]),
-    baseDamage: z.number(),
-    offensiveDamage: z.number(),
-    wasEvaded: z.boolean(),
-    wasCritical: z.boolean(),
-    criticalMultiplier: z.number(),
-    defenseReduction: z.number(),
-    mitigationReduction: z.number(),
-    finalDamage: z.number(),
-    defenderRemainingHp: z.number(),
-  })),
+  combatLog: z.array(z.union([
+    z.object({
+      eventType: z.literal("ATTACK").optional(),
+      turnNumber: z.number().int(),
+      roundNumber: z.number().int().optional(),
+      attackerId: z.string(),
+      defenderId: z.string(),
+      actionType: z.enum(["HIT", "CRITICAL", "EVADE"]),
+      baseDamage: z.number(),
+      offensiveDamage: z.number(),
+      wasEvaded: z.boolean(),
+      wasCritical: z.boolean(),
+      criticalMultiplier: z.number(),
+      defenseReduction: z.number(),
+      mitigationReduction: z.number(),
+      finalDamage: z.number(),
+      defenderRemainingHp: z.number(),
+      abilityIds: z.array(z.string()).optional(),
+      damageMultiplier: z.number().optional(),
+    }),
+    z.object({
+      eventType: z.literal("ABILITY"),
+      turnNumber: z.number().int(),
+      roundNumber: z.number().int(),
+      actorId: z.string(),
+      targetId: z.string(),
+      abilityId: z.string(),
+      abilityName: z.string(),
+      description: z.string(),
+      effect: z.discriminatedUnion("type", [
+        z.object({ type: z.literal("POWER_STRIKE"), damageMultiplier: z.number() }),
+        z.object({ type: z.literal("POISON"), damagePercentOfTargetMaxHp: z.number() }),
+      ]),
+    }),
+    z.object({
+      eventType: z.literal("STATUS_TICK"),
+      turnNumber: z.number().int(),
+      roundNumber: z.number().int(),
+      actorId: z.string(),
+      targetId: z.string(),
+      abilityId: z.string(),
+      abilityName: z.string(),
+      damage: z.number(),
+      targetRemainingHp: z.number(),
+    }),
+    z.object({
+      eventType: z.literal("PHASE_CHANGE"),
+      turnNumber: z.number().int(),
+      roundNumber: z.number().int(),
+      combatantId: z.string(),
+      phaseId: z.string(),
+      phaseName: z.string(),
+      hpPercent: z.number(),
+    }),
+  ])),
   createdAt: z.string(),
 });
 const rewardSummarySchema = z.object({
   xp: z.number().int().nonnegative(),
   gold: z.number().int().nonnegative(),
   items: z.array(itemRewardSchema),
+});
+const offerTemplateIdsSchema = z.array(z.string().min(1)).max(4);
+const rankWeightsSchema = z.object({
+  NORMAL: z.number().nonnegative().default(0),
+  ELITE: z.number().nonnegative().default(0),
+});
+const difficultyProfileSchema = z.object({
+  enemyLevelOffset: z.number().int().min(-10).max(10),
+  enemyStrengthMultiplier: z.number().positive().max(5),
+  rankWeightMultipliers: z.object({
+    NORMAL: z.number().nonnegative().max(10),
+    ELITE: z.number().nonnegative().max(10),
+  }),
+  durationMultiplier: z.number().positive().max(10),
+  rewardMultiplier: z.number().nonnegative().max(10),
+  lootChanceMultiplier: z.number().nonnegative().max(10),
+  completionBonusMultiplier: z.number().nonnegative().max(10),
+  maxItemDropsPerEncounter: z.number().int().nonnegative().max(20),
+});
+const difficultyProfilesSchema = z.object({
+  EASY: difficultyProfileSchema,
+  NORMAL: difficultyProfileSchema,
+  HARD: difficultyProfileSchema,
+  VERY_HARD: difficultyProfileSchema,
+});
+const difficultySchema = z.enum(["EASY", "NORMAL", "HARD", "VERY_HARD"]);
+const expeditionCompletionBonusSchema = z.object({
+  xp: z.number().int().nonnegative(),
+  gold: z.number().int().nonnegative(),
+  items: z.array(itemRewardSchema).default([]),
+});
+const encounterDurationByRankSchema = z.object({
+  NORMAL: z.number().int().positive().optional(),
+  ELITE: z.number().int().positive().optional(),
+});
+const expeditionRunConfigurationSchema = z.object({
+  version: z.literal(1),
+  difficulty: difficultySchema,
+  profile: difficultyProfileSchema,
+  playerLevelAtStart: z.number().int().positive(),
+  encounterCount: z.number().int().positive(),
+  allowedEnemyIds: z.array(z.string().min(1)).min(1),
+  allowedRanks: z.array(expeditionRankSchema).min(1),
+  rankWeights: rankWeightsSchema,
+  enemyLevelBand: z.object({
+    minimum: z.number().int().positive(),
+    maximum: z.number().int().positive(),
+    target: z.number().int().positive(),
+  }),
+  rankPlan: z.array(expeditionRankSchema).optional(),
+  durationByRank: encounterDurationByRankSchema,
+  fallbackDurationSeconds: z.number().int().positive(),
+  templateTimingMultiplier: z.number().positive().max(100),
+  templateCompletionBonusMultiplier: z.number().nonnegative().max(100),
+  rewards: expeditionRewardsSchema,
+  completionBonus: expeditionCompletionBonusSchema,
+  completionItemDrops: z.array(expeditionDropSchema),
 });
 const locationUnlockSchema = z.object({
   all: z.array(z.discriminatedUnion("type", [
@@ -201,41 +360,111 @@ function parseRewardSummary(value: Prisma.JsonValue): z.infer<typeof rewardSumma
   return parsed.data;
 }
 
-function toEnemyCombatSnapshot(snapshot: EnemySnapshot, combatantId: string): CombatSnapshot {
-  return {
-    id: combatantId,
-    name: snapshot.name,
-    maximumHp: snapshot.stats.maxHp,
-    remainingHp: snapshot.stats.maxHp,
-    strength: 10,
-    agility: 10,
-    intelligence: 10,
-    endurance: 10,
-    luck: 10,
-    weapon: null,
-    directAttack: {
-      attackType: snapshot.stats.attackType,
-      minDamage: snapshot.stats.minDamage,
-      maxDamage: snapshot.stats.maxDamage,
-    },
-    enemyMetadata: {
-      templateId: snapshot.templateId,
-      templateVersion: snapshot.templateVersion,
-      generatorVersion: snapshot.generatorVersion,
-      encounterLevel: snapshot.encounterLevel,
-      rank: snapshot.rank,
-      archetype: snapshot.archetype,
-      generationSeed: snapshot.generationSeed,
-    },
-    armor: snapshot.stats.armor,
-    magicalDefense: snapshot.stats.magicalDefense,
-    evadeChance: snapshot.stats.evadeChance,
-    criticalChance: snapshot.stats.criticalChance,
-    criticalDamageMultiplier: snapshot.stats.criticalDamageMultiplier,
-    damageMitigation: snapshot.stats.damageMitigation,
-    physicalArmorPenetration: 0,
-    magicalDefensePenetration: 0,
-  };
+function parseExpeditionRunConfiguration(value: Prisma.JsonValue | null) {
+  const parsed = expeditionRunConfigurationSchema.safeParse(value);
+  if (
+    !parsed.success
+    || (parsed.data.rankPlan !== undefined && parsed.data.rankPlan.length !== parsed.data.encounterCount)
+  ) {
+    throw new AppError("Stored expedition configuration is invalid.", "INVALID_EXPEDITION_SNAPSHOT", 500);
+  }
+  return parsed.data;
+}
+
+function buildExpeditionRunConfiguration(
+  template: {
+    difficultyProfiles: Prisma.JsonValue | null;
+    allowedEnemyIds: Prisma.JsonValue;
+    allowedRanks: Prisma.JsonValue;
+    rankWeights: Prisma.JsonValue;
+    encounterCount: number;
+    enemyLevelOffset: number;
+    enemyMinLevel: number | null;
+    enemyMaxLevel: number | null;
+    encounterDurationByRank: Prisma.JsonValue | null;
+    encounterIntervalSeconds: number;
+    difficultyTimeMultiplier: number;
+    completionBonusMultiplier: number;
+    rewards: Prisma.JsonValue;
+    completionBonus: Prisma.JsonValue;
+    completionItemDrops: Prisma.JsonValue | null;
+  },
+  playerLevel: number,
+  difficulty: ExpeditionDifficulty,
+) {
+  const profiles = template.difficultyProfiles === null
+    ? { success: true as const, data: difficultyProfilesSchema.parse(EXPEDITION_DIFFICULTY_PROFILES) }
+    : difficultyProfilesSchema.safeParse(template.difficultyProfiles);
+  const enemyIds = z.array(z.string().min(1)).min(1).safeParse(template.allowedEnemyIds);
+  const ranks = z.array(expeditionRankSchema).min(1).safeParse(template.allowedRanks);
+  const weights = rankWeightsSchema.safeParse(template.rankWeights);
+  const rewards = expeditionRewardsSchema.safeParse(template.rewards);
+  const completionBonus = expeditionCompletionBonusSchema.safeParse(template.completionBonus);
+  const completionItemDrops = z.array(expeditionDropSchema).safeParse(template.completionItemDrops ?? []);
+  const durationByRank = encounterDurationByRankSchema.safeParse(template.encounterDurationByRank ?? {});
+  const timingMultiplier = template.difficultyTimeMultiplier;
+  const bonusMultiplier = template.completionBonusMultiplier;
+  const minimumLevel = template.enemyMinLevel ?? 1;
+  const maximumLevel = template.enemyMaxLevel ?? 100;
+  if (
+    !profiles.success
+    || !enemyIds.success
+    || !ranks.success
+    || !weights.success
+    || !rewards.success
+    || !completionBonus.success
+    || !completionItemDrops.success
+    || !durationByRank.success
+    || !Number.isInteger(template.encounterCount)
+    || template.encounterCount < 1
+    || !Number.isInteger(template.enemyLevelOffset)
+    || !Number.isInteger(minimumLevel)
+    || !Number.isInteger(maximumLevel)
+    || minimumLevel < 1
+    || maximumLevel < minimumLevel
+    || !Number.isInteger(template.encounterIntervalSeconds)
+    || template.encounterIntervalSeconds < 1
+    || !Number.isFinite(timingMultiplier)
+    || timingMultiplier <= 0
+    || timingMultiplier > 100
+    || !Number.isFinite(bonusMultiplier)
+    || bonusMultiplier < 0
+    || bonusMultiplier > 100
+  ) {
+    throw new AppError("Expedition template configuration is invalid.", "INVALID_EXPEDITION_CONFIGURATION", 500);
+  }
+  const profile = profiles.data[difficulty];
+  const allowedRanks = ranks.data;
+  const baseRankWeights = weights.data;
+  const rankWeights = modifiedRankWeights(baseRankWeights, profile.rankWeightMultipliers);
+  for (const rank of ["NORMAL", "ELITE"] as const) {
+    if (!allowedRanks.includes(rank)) rankWeights[rank] = 0;
+  }
+  if (rankWeights.NORMAL + rankWeights.ELITE <= 0) {
+    throw new AppError("Expedition rank configuration has no available enemy.", "INVALID_EXPEDITION_CONFIGURATION", 500);
+  }
+  const targetLevel = Math.max(
+    minimumLevel,
+    Math.min(maximumLevel, playerLevel + template.enemyLevelOffset + profile.enemyLevelOffset),
+  );
+  return expeditionRunConfigurationSchema.parse({
+    version: 1,
+    difficulty,
+    profile,
+    playerLevelAtStart: playerLevel,
+    encounterCount: template.encounterCount,
+    allowedEnemyIds: enemyIds.data,
+    allowedRanks,
+    rankWeights,
+    enemyLevelBand: { minimum: minimumLevel, maximum: maximumLevel, target: targetLevel },
+    durationByRank: durationByRank.data,
+    fallbackDurationSeconds: template.encounterIntervalSeconds,
+    templateTimingMultiplier: timingMultiplier,
+    templateCompletionBonusMultiplier: bonusMultiplier,
+    rewards: rewards.data,
+    completionBonus: completionBonus.data,
+    completionItemDrops: completionItemDrops.data,
+  });
 }
 
 async function lockCharacter(tx: Prisma.TransactionClient, characterId: string) {
@@ -243,6 +472,25 @@ async function lockCharacter(tx: Prisma.TransactionClient, characterId: string) 
     SELECT "id" FROM "Character" WHERE "id" = ${characterId} FOR UPDATE
   `);
   if (rows.length === 0) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+}
+
+function isRetryableTransactionConflict(error: unknown) {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  if (error.code === "P2034") return true;
+  if (error.code !== "P2010") return false;
+  const databaseCode = error.meta?.code;
+  return databaseCode === "40001" || databaseCode === "40P01";
+}
+
+async function retryTransientTransaction<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isRetryableTransactionConflict(error) || attempt >= 2) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
+    }
+  }
 }
 
 async function readActivityQueue(characterId: string) {
@@ -256,18 +504,28 @@ async function readActivityQueue(characterId: string) {
     instanceIds.length
       ? prisma.expeditionInstance.findMany({
           where: { id: { in: instanceIds }, characterId },
-          include: { template: { select: { name: true, encounterCount: true, encounterIntervalSeconds: true } } },
+          include: {
+            template: { select: { name: true, encounterCount: true } },
+            encounters: { select: { scheduledAt: true }, orderBy: { index: "asc" } },
+          },
         })
       : Promise.resolve([]),
     instanceIds.length
       ? prisma.activityRewardStorage.findMany({
           where: { characterId, activityId: { in: instanceIds } },
-          select: { activityId: true, claimed: true },
+          select: {
+            activityId: true,
+            claimed: true,
+            rewards: { where: { claimed: false, rewardType: "ITEM" }, select: { id: true } },
+          },
         })
       : Promise.resolve([]),
   ]);
   const byInstance = new Map(instances.map((instance) => [instance.id, instance]));
-  const claimedByInstance = new Map(storages.map((storage) => [storage.activityId, storage.claimed]));
+  const storageByInstance = new Map(storages.map((storage) => [
+    storage.activityId,
+    { claimed: storage.claimed, pendingItemCount: storage.rewards.length },
+  ]));
   const templates = await prisma.expeditionTemplate.findMany({
     where: { id: { in: [...new Set(entries.filter((entry) => entry.activityType === "EXPEDITION").map((entry) => entry.activityId))] } },
     select: { id: true, name: true },
@@ -280,6 +538,9 @@ async function readActivityQueue(characterId: string) {
       id: entry.id,
       activityType: entry.activityType as ActivityType,
       activityId: entry.activityId,
+      difficulty: entry.difficulty && isExpeditionDifficulty(entry.difficulty)
+        ? entry.difficulty
+        : undefined,
       name: nameByTemplate.get(entry.activityId) ?? instance?.template.name ?? entry.activityId,
       position: entry.position,
       status: entry.status,
@@ -289,12 +550,18 @@ async function readActivityQueue(characterId: string) {
       resultId: entry.resultId,
       nextEncounterAt: instance?.nextEncounterAt?.toISOString() ?? null,
       endsAt: instance
-        ? new Date(instance.startedAt.getTime() + instance.template.encounterCount * instance.template.encounterIntervalSeconds * 1000).toISOString()
+        ? instance.encounters.at(-1)?.scheduledAt.toISOString() ?? null
         : null,
       currentEncounterIndex: instance?.currentEncounterIndex ?? 0,
-      encounterCount: instance?.template.encounterCount ?? null,
+      encounterCount: instance
+        ? instance.configurationSnapshot === null
+          ? instance.template.encounterCount
+          : parseExpeditionRunConfiguration(instance.configurationSnapshot).encounterCount
+        : null,
+      combatReportIds: instance ? parseCombatResults(instance.combatResults).map((result) => result.combatId) : [],
       rewardSummary: instance ? parseRewardSummary(instance.rewardSummary) : null,
-      rewardClaimed: entry.resultId ? (claimedByInstance.get(entry.resultId) ?? true) : false,
+      pendingItemCount: entry.resultId ? (storageByInstance.get(entry.resultId)?.pendingItemCount ?? 0) : 0,
+      rewardClaimed: entry.resultId ? (storageByInstance.get(entry.resultId)?.claimed ?? true) : false,
       claimedAt: instance?.claimedAt?.toISOString() ?? null,
     };
   });
@@ -350,90 +617,313 @@ export async function hasCompletedQuestForCharacter(characterId: string, questId
   return hasCompletedQuest(characterId, questId);
 }
 
+const OFFER_LIFETIME_MS = 6 * 60 * 60 * 1000;
+const MAX_EXPEDITION_OFFERS = 4;
+const MIN_EXPEDITION_OFFERS = 3;
+
+async function createOrReuseExpeditionOffer(
+  tx: Prisma.TransactionClient,
+  characterId: string,
+  locationId: string,
+  level: number,
+  now: Date,
+  forceRefresh = false,
+) {
+  const existing = await tx.expeditionOffer.findUnique({
+    where: { characterId_locationId: { characterId, locationId } },
+  });
+  if (!forceRefresh && existing && existing.expiresAt > now) {
+    const ids = offerTemplateIdsSchema.safeParse(existing.templateIds);
+    if (!ids.success) throw new AppError("Stored expedition offer is invalid.", "INVALID_EXPEDITION_OFFER", 500);
+    const stillUsable = ids.data.length >= MIN_EXPEDITION_OFFERS
+      ? await tx.expeditionTemplate.count({
+          where: {
+            id: { in: ids.data },
+            locationId,
+            isActive: true,
+            minLevel: { lte: level },
+            maxLevel: { gte: level },
+          },
+        })
+      : 0;
+    if (
+      stillUsable === ids.data.length
+      && ids.data.length >= MIN_EXPEDITION_OFFERS
+      && ids.data.length <= MAX_EXPEDITION_OFFERS
+      && new Set(ids.data).size === ids.data.length
+    ) {
+      return { templateIds: ids.data, createdAt: existing.createdAt, expiresAt: existing.expiresAt };
+    }
+  }
+
+  const templates = await tx.expeditionTemplate.findMany({
+    where: {
+      locationId,
+      isActive: true,
+      minLevel: { lte: level },
+      maxLevel: { gte: level },
+    },
+    select: { id: true },
+    orderBy: [{ name: "asc" }, { id: "asc" }],
+  });
+  if (templates.length < MIN_EXPEDITION_OFFERS) {
+    throw new AppError(
+      "This location does not have enough configured expedition offers.",
+      "EXPEDITION_OFFERS_UNAVAILABLE",
+      503,
+    );
+  }
+  const candidates = templates.map(({ id }) => id);
+  const random = createSeededRandom(secureSeed());
+  for (let index = candidates.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(random() * (index + 1));
+    [candidates[index], candidates[swapIndex]] = [candidates[swapIndex], candidates[index]];
+  }
+  const templateIds = candidates.slice(0, MAX_EXPEDITION_OFFERS);
+  const expiresAt = new Date(now.getTime() + OFFER_LIFETIME_MS);
+  const offer = await tx.expeditionOffer.upsert({
+    where: { characterId_locationId: { characterId, locationId } },
+    create: {
+      characterId,
+      locationId,
+      templateIds: asJson(templateIds),
+      createdAt: now,
+      expiresAt,
+    },
+    update: {
+      templateIds: asJson(templateIds),
+      createdAt: now,
+      expiresAt,
+    },
+  });
+  return { templateIds, createdAt: offer.createdAt, expiresAt: offer.expiresAt };
+}
+
 export async function getAvailableActivities() {
   const { character } = await requireCharacter();
-  const [quests, locations] = await Promise.all([
+  const [quests, locations, persistedCharacter] = await Promise.all([
     getQuestJournal(character.id, character.level),
     parseLocationAvailability(character.id, character.level),
+    prisma.character.findUnique({
+      where: { id: character.id },
+      select: { currentLocationSlug: true },
+    }),
   ]);
-  const unlockedLocationIds = locations.filter((location) => location.unlocked).map((location) => location.id);
-  const templates = await prisma.expeditionTemplate.findMany({
-    where: {
-      isActive: true,
-      minLevel: { lte: character.level },
-      maxLevel: { gte: character.level },
-      locationId: { in: unlockedLocationIds },
-    },
-    include: { location: { select: { id: true, name: true } } },
-    orderBy: [{ minLevel: "asc" }, { name: "asc" }],
-  });
+  if (!persistedCharacter) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+  const currentLocation = locations.find((location) =>
+    location.slug === persistedCharacter.currentLocationSlug && location.unlocked,
+  );
+  const locationRecord = currentLocation
+    ? await prisma.location.findFirst({
+        where: { slug: currentLocation.slug, isActive: true },
+        select: { id: true, slug: true, name: true },
+      })
+    : null;
+  if (!currentLocation) {
+    throw new AppError("Enter an unlocked location before viewing expeditions.", "LOCATION_NOT_VISITED", 409);
+  }
+
+  const offer = locationRecord
+    ? await prisma.$transaction(async (tx) => {
+        await lockCharacter(tx, character.id);
+        return createOrReuseExpeditionOffer(tx, character.id, locationRecord.id, character.level, new Date());
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable })
+    : null;
+  const templates = offer && offer.templateIds.length > 0
+    ? await prisma.expeditionTemplate.findMany({
+        where: { id: { in: offer.templateIds }, locationId: locationRecord!.id, isActive: true },
+        include: { location: { select: { id: true, name: true } } },
+        orderBy: { name: "asc" },
+      })
+    : [];
   const expeditions = await Promise.all(templates.map(async (template) => {
-    const enemyIds = z.array(z.string().min(1)).safeParse(template.allowedEnemyIds);
-    const ranks = z.array(rankSchema).safeParse(template.allowedRanks);
-    const rankWeights = z.record(z.string(), z.number().nonnegative()).safeParse(template.rankWeights);
-    const rewards = expeditionRewardsSchema.safeParse(template.rewards);
-    const completionBonus = z.object({
-      xp: z.number().int().nonnegative(),
-      gold: z.number().int().nonnegative(),
-      items: z.array(itemRewardSchema).default([]),
-    }).safeParse(template.completionBonus);
-    if (!enemyIds.success || !ranks.success || !rankWeights.success || !rewards.success || !completionBonus.success) {
-      throw new AppError("Expedition template configuration is invalid.", "INVALID_EXPEDITION_CONFIGURATION", 500);
+    const enemyIds = z.array(z.string().min(1)).min(1).safeParse(template.allowedEnemyIds);
+    const ranks = z.array(expeditionRankSchema).min(1).safeParse(template.allowedRanks);
+    if (!enemyIds.success || !ranks.success) {
+      throw new AppError("Expedition enemy configuration is invalid.", "INVALID_EXPEDITION_CONFIGURATION", 500);
     }
     const enemyTemplates = await prisma.enemyTemplate.findMany({
       where: {
         isActive: true,
-        OR: [{ id: { in: enemyIds.data } }, { slug: { in: enemyIds.data } }],
+        OR: [
+          { id: { in: enemyIds.data } },
+          { slug: { in: enemyIds.data } },
+        ],
         rank: { in: ranks.data },
       },
-      select: { id: true, slug: true, name: true, rank: true, minLevel: true, maxLevel: true },
+      select: { id: true, slug: true, rank: true, minLevel: true, maxLevel: true, rewardOverrides: true },
       orderBy: { name: "asc" },
     });
-    if (enemyTemplates.length === 0) {
-      throw new AppError("Expedition has no active enemies.", "INVALID_EXPEDITION_CONFIGURATION", 500);
+    const difficultyOptions = EXPEDITION_DIFFICULTY_ORDER.map((selectedDifficulty) => {
+      const config = buildExpeditionRunConfiguration(template, character.level, selectedDifficulty);
+      const eligibleEnemies = enemyTemplates.filter((enemy) =>
+        Math.max(enemy.minLevel, config.enemyLevelBand.minimum)
+        <= Math.min(enemy.maxLevel, config.enemyLevelBand.maximum)
+        && enemy.minLevel <= config.enemyLevelBand.target
+        && enemy.maxLevel >= config.enemyLevelBand.target,
+      );
+      if (eligibleEnemies.length === 0) {
+        throw new AppError("Expedition has no active enemies.", "INVALID_EXPEDITION_CONFIGURATION", 500);
+      }
+      const effectiveWeights = {
+        NORMAL: eligibleEnemies.some((enemy) => enemy.rank === "NORMAL") ? config.rankWeights.NORMAL : 0,
+        ELITE: eligibleEnemies.some((enemy) => enemy.rank === "ELITE") ? config.rankWeights.ELITE : 0,
+      };
+      if (effectiveWeights.NORMAL + effectiveWeights.ELITE <= 0) {
+        throw new AppError("Expedition rank configuration has no available enemy.", "INVALID_EXPEDITION_CONFIGURATION", 500);
+      }
+      const rankProfile = approximateRankProfile(config.encounterCount, effectiveWeights);
+      const completionBonus = scaledCompletionBonus(
+        config.completionBonus,
+        config.templateCompletionBonusMultiplier * config.profile.completionBonusMultiplier,
+      );
+      const rankAverageReward = (rank: "NORMAL" | "ELITE", field: "xpReward" | "goldReward", fallback: number) => {
+        const enemies = eligibleEnemies.filter((enemy) => enemy.rank === rank);
+        if (enemies.length === 0) return fallback;
+        const rewards = enemies.map((enemy) => {
+          const parsed = enemyRewardOverridesSchema.safeParse(enemy.rewardOverrides);
+          if (!parsed.success) {
+            throw new AppError("Enemy reward configuration is invalid.", "INVALID_ENEMY_CONFIGURATION", 500);
+          }
+          return parsed.data[field] ?? fallback;
+        });
+        return rewards.reduce((sum, reward) => sum + reward, 0) / rewards.length;
+      };
+      const totalWeight = effectiveWeights.NORMAL + effectiveWeights.ELITE;
+      const expectedBaseXp = (
+        effectiveWeights.NORMAL * rankAverageReward("NORMAL", "xpReward", config.rewards.xpPerEnemy)
+        + effectiveWeights.ELITE * rankAverageReward("ELITE", "xpReward", config.rewards.xpPerEnemy)
+      ) / totalWeight;
+      const expectedBaseGold = (
+        effectiveWeights.NORMAL * rankAverageReward("NORMAL", "goldReward", config.rewards.goldPerEnemy)
+        + effectiveWeights.ELITE * rankAverageReward("ELITE", "goldReward", config.rewards.goldPerEnemy)
+      ) / totalWeight;
+      const rankDuration = (rank: "NORMAL" | "ELITE") => encounterDurationSeconds(
+        rank,
+        config.durationByRank,
+        config.templateTimingMultiplier * config.profile.durationMultiplier,
+        config.fallbackDurationSeconds,
+      );
+      const estimatedDurationSeconds = Math.round(
+        rankProfile.NORMAL * rankDuration("NORMAL") + rankProfile.ELITE * rankDuration("ELITE"),
+      );
+      const availableRanks = new Set<"NORMAL" | "ELITE">();
+      if (effectiveWeights.NORMAL > 0) availableRanks.add("NORMAL");
+      if (effectiveWeights.ELITE > 0) availableRanks.add("ELITE");
+      const availableEnemyIds = new Set(eligibleEnemies
+        .filter((enemy) => enemy.rank !== "BOSS" && availableRanks.has(enemy.rank))
+        .flatMap((enemy) => [enemy.id, enemy.slug]));
+      const possibleDrops = [...config.rewards.itemDrops, ...config.completionItemDrops].filter((drop) =>
+        (!drop.difficulties || drop.difficulties.includes(selectedDifficulty))
+        && (!drop.rank || availableRanks.has(drop.rank))
+        && (!drop.enemyTemplateId || availableEnemyIds.has(drop.enemyTemplateId)),
+      );
+      return {
+        difficulty: selectedDifficulty,
+        profile: config.profile,
+        enemyLevel: config.enemyLevelBand.target,
+        rankProfile,
+        estimatedDurationSeconds,
+        estimatedXp: Math.round(
+          expectedBaseXp * config.encounterCount * config.profile.rewardMultiplier + completionBonus.xp,
+        ),
+        estimatedGold: Math.round(
+          expectedBaseGold * config.encounterCount * config.profile.rewardMultiplier + completionBonus.gold,
+        ),
+        possibleDrops,
+      };
+    });
+    const possibleDrops = difficultyOptions.flatMap((option) => option.possibleDrops);
+    const dropTemplateIds = [...new Set(possibleDrops.map((drop) => drop.templateId))];
+    const dropTemplates = dropTemplateIds.length
+      ? await prisma.itemTemplate.findMany({
+          where: { active: true, OR: [{ id: { in: dropTemplateIds } }, { slug: { in: dropTemplateIds } }] },
+          select: { id: true, slug: true, name: true },
+        })
+      : [];
+    const nameByDropId = new Map<string, string>();
+    for (const item of dropTemplates) {
+      nameByDropId.set(item.id, item.name);
+      nameByDropId.set(item.slug, item.name);
     }
+    const normalOption = difficultyOptions.find((option) => option.difficulty === "NORMAL");
+    if (!normalOption) throw new AppError("Normal expedition profile is unavailable.", "INVALID_EXPEDITION_CONFIGURATION", 500);
+    const eligibleEnemies = enemyTemplates.filter((enemy) =>
+      Math.max(enemy.minLevel, template.enemyMinLevel ?? enemy.minLevel)
+      <= Math.min(enemy.maxLevel, template.enemyMaxLevel ?? enemy.maxLevel),
+    );
+    const enemyLevelMinimum = Math.min(...eligibleEnemies.map((enemy) =>
+      Math.max(enemy.minLevel, template.enemyMinLevel ?? enemy.minLevel),
+    ));
+    const enemyLevelMaximum = Math.max(...eligibleEnemies.map((enemy) =>
+      Math.min(enemy.maxLevel, template.enemyMaxLevel ?? enemy.maxLevel),
+    ));
     return {
       id: template.id,
       slug: template.slug,
       name: template.name,
       description: template.description,
       location: template.location,
+      difficulty: "NORMAL",
+      difficultyOptions: difficultyOptions.map((option) => ({
+        difficulty: option.difficulty,
+        rankProfile: option.rankProfile,
+        estimatedDurationSeconds: option.estimatedDurationSeconds,
+        estimatedXp: option.estimatedXp,
+        estimatedGold: option.estimatedGold,
+        enemyLevel: option.enemyLevel,
+        enemyLevelOffset: option.profile.enemyLevelOffset,
+        enemyStrengthMultiplier: option.profile.enemyStrengthMultiplier,
+        durationMultiplier: option.profile.durationMultiplier,
+        rewardMultiplier: option.profile.rewardMultiplier,
+        lootChanceMultiplier: option.profile.lootChanceMultiplier,
+        maxItemDropsPerEncounter: option.profile.maxItemDropsPerEncounter,
+        possibleLoot: option.possibleDrops.map((drop) => ({
+          name: nameByDropId.get(drop.templateId) ?? drop.templateId,
+          rarity: drop.rarity,
+          chance: Math.min(1, drop.chance * option.profile.lootChanceMultiplier),
+        })),
+      })),
+      recommendedLevel: template.recommendedLevel ?? Math.round((template.minLevel + template.maxLevel) / 2),
       minLevel: template.minLevel,
       maxLevel: template.maxLevel,
+      enemyMinLevel: enemyLevelMinimum,
+      enemyMaxLevel: enemyLevelMaximum,
       encounterCount: template.encounterCount,
-      encounterIntervalSeconds: template.encounterIntervalSeconds,
-      enemies: enemyTemplates.map((enemy) => ({ ...enemy, image: "/assets/placeholder.png" })),
-      rewards: rewards.data,
-      completionBonus: completionBonus.data,
+      rankProfile: normalOption.rankProfile,
+      estimatedDurationSeconds: normalOption.estimatedDurationSeconds,
+      estimatedXp: normalOption.estimatedXp,
+      estimatedGold: normalOption.estimatedGold,
+      possibleLoot: normalOption.possibleDrops.map((drop) => ({
+        name: nameByDropId.get(drop.templateId) ?? drop.templateId,
+        rarity: drop.rarity,
+        chance: Math.min(1, drop.chance * normalOption.profile.lootChanceMultiplier),
+      })),
     };
   }));
-  return { quests, expeditions };
+  return {
+    quests,
+    expeditions,
+    currentLocation: locationRecord,
+    characterLevel: character.level,
+    offerExpiresAt: offer?.expiresAt.toISOString() ?? null,
+  };
 }
 
 async function chooseEnemySnapshots(
   tx: Prisma.TransactionClient,
-  template: {
-    id: string;
-    allowedEnemyIds: Prisma.JsonValue;
-    allowedRanks: Prisma.JsonValue;
-    rankWeights: Prisma.JsonValue;
-    encounterCount: number;
-    enemyLevelOffset: number;
-  },
-  character: { id: string; level: number },
+  config: z.infer<typeof expeditionRunConfigurationSchema>,
   seed: string,
+  previousEnemies?: EnemySnapshot[],
 ) {
-  const ids = z.array(z.string().min(1)).safeParse(template.allowedEnemyIds);
-  const ranks = z.array(rankSchema).safeParse(template.allowedRanks);
-  const weights = z.record(z.string(), z.number().nonnegative()).safeParse(template.rankWeights);
-  if (!ids.success || !ranks.success || !weights.success) {
-    throw new AppError("Expedition enemy configuration is invalid.", "INVALID_EXPEDITION_CONFIGURATION", 500);
-  }
   const candidates = await tx.enemyTemplate.findMany({
     where: {
       isActive: true,
-      OR: [{ id: { in: ids.data } }, { slug: { in: ids.data } }],
-      rank: { in: ranks.data },
+      OR: [
+        { id: { in: config.allowedEnemyIds } },
+        { slug: { in: config.allowedEnemyIds } },
+      ],
+      rank: { in: config.allowedRanks },
     },
     select: { id: true, slug: true, rank: true, minLevel: true, maxLevel: true },
     orderBy: { id: "asc" },
@@ -441,29 +931,59 @@ async function chooseEnemySnapshots(
   if (candidates.length === 0) {
     throw new AppError("Expedition has no active enemies.", "INVALID_EXPEDITION_CONFIGURATION", 500);
   }
-  const weighted = candidates
-    .map((candidate) => ({ candidate, weight: weights.data[candidate.rank] ?? 0 }))
-    .filter((entry) => entry.weight > 0);
+  const candidatesByRank = {
+    NORMAL: candidates.filter((candidate) => candidate.rank === "NORMAL"
+      && Math.max(candidate.minLevel, config.enemyLevelBand.minimum)
+        <= Math.min(candidate.maxLevel, config.enemyLevelBand.maximum)
+      && candidate.minLevel <= config.enemyLevelBand.target
+      && candidate.maxLevel >= config.enemyLevelBand.target),
+    ELITE: candidates.filter((candidate) => candidate.rank === "ELITE"
+      && Math.max(candidate.minLevel, config.enemyLevelBand.minimum)
+        <= Math.min(candidate.maxLevel, config.enemyLevelBand.maximum)
+      && candidate.minLevel <= config.enemyLevelBand.target
+      && candidate.maxLevel >= config.enemyLevelBand.target),
+  };
+  const weighted = (["NORMAL", "ELITE"] as const)
+    .map((rank) => ({ rank, weight: config.rankWeights[rank] ?? 0 }))
+    .filter((entry) => entry.weight > 0 && candidatesByRank[entry.rank].length > 0);
   if (weighted.length === 0) {
     throw new AppError("Expedition enemy ranks have no positive weight.", "INVALID_EXPEDITION_CONFIGURATION", 500);
   }
 
   const random = createSeededRandom(seed);
   const snapshots: EnemySnapshot[] = [];
-  for (let index = 0; index < template.encounterCount; index += 1) {
-    const totalWeight = weighted.reduce((sum, entry) => sum + entry.weight, 0);
-    let roll = random() * totalWeight;
-    let chosen = weighted[weighted.length - 1].candidate;
-    for (const entry of weighted) {
-      roll -= entry.weight;
-      if (roll < 0) {
-        chosen = entry.candidate;
-        break;
+  for (let index = 0; index < config.encounterCount; index += 1) {
+    let chosenRank = config.rankPlan?.[index];
+    if (!chosenRank) {
+      const totalWeight = weighted.reduce((sum, entry) => sum + entry.weight, 0);
+      let roll = random() * totalWeight;
+      chosenRank = weighted[weighted.length - 1].rank;
+      for (const entry of weighted) {
+        roll -= entry.weight;
+        if (roll < 0) {
+          chosenRank = entry.rank;
+          break;
+        }
       }
     }
-    const desiredLevel = character.level + template.enemyLevelOffset;
-    const encounterLevel = Math.max(chosen.minLevel, Math.min(chosen.maxLevel, desiredLevel));
-    snapshots.push(await generateEnemyForEncounter(chosen.id, encounterLevel, character.level));
+    const candidatesForRank = candidatesByRank[chosenRank];
+    if (!candidatesForRank || candidatesForRank.length === 0) {
+      throw new AppError("Expedition retry rank is no longer available.", "INVALID_EXPEDITION_CONFIGURATION", 409);
+    }
+    const previousId = previousEnemies?.[index]?.templateId;
+    const alternativeCandidates = previousId
+      ? candidatesForRank.filter((candidate) => candidate.id !== previousId)
+      : candidatesForRank;
+    const rankCandidates = alternativeCandidates.length > 0 ? alternativeCandidates : candidatesForRank;
+    const chosen = rankCandidates[Math.floor(random() * rankCandidates.length)];
+    const minimumLevel = Math.max(chosen.minLevel, config.enemyLevelBand.minimum);
+    const maximumLevel = Math.min(chosen.maxLevel, config.enemyLevelBand.maximum);
+    const encounterLevel = Math.max(minimumLevel, Math.min(maximumLevel, config.enemyLevelBand.target));
+    const enemy = await generateEnemyForEncounter(chosen.id, encounterLevel, config.playerLevelAtStart);
+    snapshots.push({
+      ...enemy,
+      stats: scaledEnemyStats(enemy.stats, config.profile.enemyStrengthMultiplier),
+    });
   }
   return snapshots;
 }
@@ -496,22 +1016,59 @@ async function startNextActivity(
     });
     return startNextActivity(tx, characterId, now);
   }
-  const seed = secureSeed();
-  const enemySnapshots = await chooseEnemySnapshots(tx, template, character, seed);
-  const playerSnapshot = await buildCombatSnapshot(character, tx);
-  const rewards = expeditionRewardsSchema.safeParse(template.rewards);
-  if (!rewards.success) {
-    throw new AppError("Expedition reward configuration is invalid.", "INVALID_EXPEDITION_CONFIGURATION", 500);
+  const difficultyValue = next.difficulty ?? "NORMAL";
+  if (!isExpeditionDifficulty(difficultyValue)) {
+    throw new AppError("Expedition difficulty is invalid.", "INVALID_EXPEDITION_CONFIGURATION", 500);
   }
-  const completedBonus = parseActivityRewards(template.completionBonus);
-  const firstEncounterAt = new Date(now.getTime() + template.encounterIntervalSeconds * 1000);
+  const difficulty = difficultyValue;
+  const config = next.configurationSnapshot === null
+    ? buildExpeditionRunConfiguration(template, character.level, difficulty)
+    : parseExpeditionRunConfiguration(next.configurationSnapshot);
+  const seed = secureSeed();
+  const previousInstance = next.retryOfExpeditionId
+    ? await tx.expeditionInstance.findFirst({
+        where: { id: next.retryOfExpeditionId, characterId, status: "FAILED" },
+        select: { enemySnapshots: true },
+      })
+    : null;
+  if (next.retryOfExpeditionId && !previousInstance) {
+    throw new AppError("The failed expedition can no longer be retried.", "EXPEDITION_RETRY_UNAVAILABLE", 409);
+  }
+  const previousEnemies = previousInstance ? parseEnemySnapshots(previousInstance.enemySnapshots) : undefined;
+  const enemySnapshots = await chooseEnemySnapshots(tx, config, seed, previousEnemies);
+  const persistedConfig = expeditionRunConfigurationSchema.parse({
+    ...config,
+    rankPlan: config.rankPlan ?? enemySnapshots.map((enemy) => enemy.rank),
+  });
+  const playerSnapshot = await buildCombatSnapshot(character, tx);
+  const durations = enemySnapshots.map((enemy) => {
+    const rank = expeditionRankSchema.safeParse(enemy.rank);
+    if (!rank.success) {
+      throw new AppError("Standard expeditions cannot contain Boss enemies.", "INVALID_EXPEDITION_SNAPSHOT", 500);
+    }
+    return encounterDurationSeconds(
+      rank.data,
+      config.durationByRank,
+      config.templateTimingMultiplier * config.profile.durationMultiplier,
+      config.fallbackDurationSeconds,
+    );
+  });
+  const scheduledTimes: Date[] = [];
+  let scheduledAt = now;
+  for (const duration of durations) {
+    scheduledAt = new Date(scheduledAt.getTime() + duration * 1000);
+    scheduledTimes.push(scheduledAt);
+  }
   const instance = await tx.expeditionInstance.create({
     data: {
       characterId,
       templateId: template.id,
       status: "ACTIVE",
+      difficulty,
+      configurationSnapshot: asJson(persistedConfig),
+      retryOfExpeditionId: next.retryOfExpeditionId,
       startedAt: now,
-      nextEncounterAt: firstEncounterAt,
+      nextEncounterAt: scheduledTimes[0],
       seed,
       playerSnapshot: asJson(playerSnapshot),
       enemySnapshots: asJson(enemySnapshots),
@@ -522,8 +1079,8 @@ async function startNextActivity(
       encounters: {
         create: enemySnapshots.map((enemySnapshot, index) => ({
           index,
-          scheduledAt: new Date(firstEncounterAt.getTime()
-            + index * template.encounterIntervalSeconds * 1000),
+          scheduledAt: scheduledTimes[index],
+          durationSeconds: durations[index],
           status: "PENDING",
           enemySnapshot: asJson(enemySnapshot),
         })),
@@ -534,8 +1091,6 @@ async function startNextActivity(
     where: { id: next.id },
     data: { status: "ACTIVE", startedAt: now, resultId: instance.id },
   });
-  void rewards;
-  void completedBonus;
 }
 
 function queueLimitMessage(error: unknown): never {
@@ -563,6 +1118,7 @@ export async function scheduleActivity(input: unknown) {
       validateQueueLimit(entries.map((entry) => ({
         ...entry,
         activityType: entry.activityType as ActivityType,
+        difficulty: entry.difficulty && isExpeditionDifficulty(entry.difficulty) ? entry.difficulty : undefined,
         status: entry.status as "QUEUED" | "ACTIVE" | "COMPLETED" | "FAILED",
         scheduledAt: entry.scheduledAt.toISOString(),
         startedAt: entry.startedAt?.toISOString() ?? null,
@@ -570,22 +1126,51 @@ export async function scheduleActivity(input: unknown) {
       })), "EXPEDITION");
       const template = await tx.expeditionTemplate.findFirst({
         where: { isActive: true, OR: [{ id: data.activityId }, { slug: data.activityId }] },
-        include: { location: { select: { isActive: true } } },
+        include: { location: { select: { id: true, slug: true, isActive: true } } },
       });
       if (!template) throw new AppError("Expedition not found.", "ACTIVITY_NOT_FOUND", 404);
       if (character.level < template.minLevel || character.level > template.maxLevel) {
         throw new AppError("Character level is outside this expedition's range.", "EXPEDITION_LEVEL_REQUIRED", 409);
       }
       if (!template.location.isActive) throw new AppError("Expedition location is unavailable.", "LOCATION_LOCKED", 409);
+      const currentLocation = await tx.character.findUnique({
+        where: { id: character.id },
+        select: { currentLocationSlug: true },
+      });
+      if (currentLocation?.currentLocationSlug !== template.location.slug) {
+        throw new AppError("Expeditions can only be used in the current location.", "LOCATION_NOT_CURRENT", 409);
+      }
+      const offer = await tx.expeditionOffer.findUnique({
+        where: {
+          characterId_locationId: { characterId: character.id, locationId: template.location.id },
+        },
+      });
+      if (!offer) {
+        throw new AppError("This expedition is not in the current offer list.", "EXPEDITION_NOT_OFFERED", 409);
+      }
+      const offeredIds = offerTemplateIdsSchema.safeParse(offer.templateIds);
+      if (!offeredIds.success) {
+        throw new AppError("Stored expedition offer is invalid.", "INVALID_EXPEDITION_OFFER", 500);
+      }
+      if (offer.expiresAt <= now || !offeredIds.data.includes(template.id)) {
+        throw new AppError("This expedition offer is no longer available. Refresh the offer list.", "EXPEDITION_OFFER_EXPIRED", 409);
+      }
       const maxPosition = await tx.activityQueueEntry.aggregate({
         where: { characterId: character.id },
         _max: { position: true },
       });
+      const config = buildExpeditionRunConfiguration(
+        template,
+        character.level,
+        data.difficulty ?? "NORMAL",
+      );
       await tx.activityQueueEntry.create({
         data: {
           characterId: character.id,
           activityType: "EXPEDITION",
           activityId: template.id,
+          difficulty: data.difficulty ?? "NORMAL",
+          configurationSnapshot: asJson(config),
           position: (maxPosition._max.position ?? -1) + 1,
           status: "QUEUED",
           scheduledAt: now,
@@ -594,6 +1179,108 @@ export async function scheduleActivity(input: unknown) {
       await startNextActivity(tx, character.id, now);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
+    queueLimitMessage(error);
+  }
+  return readActivityQueue(character.id);
+}
+
+export async function retryExpeditionActivity(input: unknown) {
+  const { expeditionId } = retryExpeditionSchema.parse(input);
+  const { character } = await requireCharacter();
+  const now = new Date();
+  try {
+    await retryTransientTransaction(() => prisma.$transaction(async (tx) => {
+      await lockCharacter(tx, character.id);
+      const source = await tx.expeditionInstance.findFirst({
+        where: { id: expeditionId, characterId: character.id, status: "FAILED" },
+        include: { template: { include: { location: { select: { slug: true, isActive: true } } } } },
+      });
+      if (!source) {
+        throw new AppError("Failed expedition report not found.", "REPORT_NOT_FOUND", 404);
+      }
+      const currentLocation = await tx.character.findUnique({
+        where: { id: character.id },
+        select: { currentLocationSlug: true },
+      });
+      if (!source.template.location.isActive
+        || currentLocation?.currentLocationSlug !== source.template.location.slug) {
+        throw new AppError("Retry this expedition from its unlocked current location.", "LOCATION_NOT_CURRENT", 409);
+      }
+      const existingRetry = await tx.activityQueueEntry.findUnique({
+        where: { retryOfExpeditionId: source.id },
+        select: { id: true },
+      });
+      if (existingRetry) {
+        throw new AppError("This failed expedition has already been retried.", "EXPEDITION_RETRY_USED", 409);
+      }
+      const entries = await tx.activityQueueEntry.findMany({
+        where: { characterId: character.id, status: { in: ["QUEUED", "ACTIVE"] } },
+      });
+      validateQueueLimit(entries.map((entry) => ({
+        ...entry,
+        activityType: entry.activityType as ActivityType,
+        difficulty: entry.difficulty && isExpeditionDifficulty(entry.difficulty) ? entry.difficulty : undefined,
+        status: entry.status as "QUEUED" | "ACTIVE" | "COMPLETED" | "FAILED",
+        scheduledAt: entry.scheduledAt.toISOString(),
+        startedAt: entry.startedAt?.toISOString() ?? null,
+        completedAt: entry.completedAt?.toISOString() ?? null,
+      })), "EXPEDITION");
+
+      const oldEnemies = parseEnemySnapshots(source.enemySnapshots);
+      if (oldEnemies.length === 0) {
+        throw new AppError("The failed expedition snapshot cannot be retried.", "EXPEDITION_RETRY_UNAVAILABLE", 409);
+      }
+      const difficulty = isExpeditionDifficulty(source.difficulty) ? source.difficulty : "NORMAL";
+      const originalConfiguration = source.configurationSnapshot === null
+        ? (() => {
+            const config = buildExpeditionRunConfiguration(source.template, character.level, difficulty);
+            const levels = oldEnemies.map((enemy) => enemy.encounterLevel);
+            return expeditionRunConfigurationSchema.parse({
+              ...config,
+              encounterCount: oldEnemies.length,
+              enemyLevelBand: {
+                minimum: Math.min(...levels),
+                maximum: Math.max(...levels),
+                target: levels[Math.floor(levels.length / 2)],
+              },
+              rankPlan: oldEnemies.map((enemy) => enemy.rank),
+            });
+          })()
+        : parseExpeditionRunConfiguration(source.configurationSnapshot);
+      if (originalConfiguration.difficulty !== difficulty
+        || originalConfiguration.encounterCount !== oldEnemies.length
+        || !originalConfiguration.rankPlan) {
+        throw new AppError("The failed expedition snapshot cannot be retried.", "EXPEDITION_RETRY_UNAVAILABLE", 409);
+      }
+      const maxPosition = await tx.activityQueueEntry.aggregate({
+        where: { characterId: character.id },
+        _max: { position: true },
+      });
+      await tx.activityQueueEntry.create({
+        data: {
+          characterId: character.id,
+          activityType: "EXPEDITION",
+          activityId: source.templateId,
+          difficulty,
+          configurationSnapshot: asJson(originalConfiguration),
+          retryOfExpeditionId: source.id,
+          position: (maxPosition._max.position ?? -1) + 1,
+          status: "QUEUED",
+          scheduledAt: now,
+        },
+      });
+      await startNextActivity(tx, character.id, now);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      const existingRetry = await prisma.activityQueueEntry.findUnique({
+        where: { retryOfExpeditionId: expeditionId },
+        select: { id: true },
+      });
+      if (existingRetry) {
+        throw new AppError("This failed expedition has already been retried.", "EXPEDITION_RETRY_USED", 409);
+      }
+    }
     queueLimitMessage(error);
   }
   return readActivityQueue(character.id);
@@ -688,15 +1375,26 @@ function itemDropsForEncounter(
   seed: string,
   index: number,
   drops: ExpeditionItemDrop[],
+  input: {
+    enemyTemplateId: string;
+    rank: "NORMAL" | "ELITE";
+    difficulty: ExpeditionDifficulty;
+    profile: z.infer<typeof difficultyProfileSchema>;
+  },
 ) {
   const random = createSeededRandom(`${seed}:loot:${index}`);
-  return drops.flatMap((drop) => random() < drop.chance
+  const eligible = drops.filter((drop) =>
+    (!drop.rank || drop.rank === input.rank)
+    && (!drop.enemyTemplateId || drop.enemyTemplateId === input.enemyTemplateId)
+    && (!drop.difficulties || drop.difficulties.includes(input.difficulty)),
+  );
+  return eligible.flatMap((drop) => random() < Math.min(1, drop.chance * input.profile.lootChanceMultiplier)
     ? [{ templateId: drop.templateId, rarity: drop.rarity, quantity: drop.quantity }]
-    : []);
+    : []).slice(0, input.profile.maxItemDropsPerEncounter);
 }
 
 async function resolveOneDueEncounter(characterId: string, expeditionId: string, now: Date) {
-  return prisma.$transaction(async (tx) => {
+  return retryTransientTransaction(() => prisma.$transaction(async (tx) => {
     await lockCharacter(tx, characterId);
     const instance = await tx.expeditionInstance.findFirst({
       where: {
@@ -725,6 +1423,17 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
     }
     if (encounter.scheduledAt > now) return false;
 
+    const difficulty = isExpeditionDifficulty(instance.difficulty) ? instance.difficulty : "NORMAL";
+    const config = instance.configurationSnapshot === null
+      ? buildExpeditionRunConfiguration(instance.template, instance.template.minLevel, difficulty)
+      : parseExpeditionRunConfiguration(instance.configurationSnapshot);
+    if (config.difficulty !== difficulty || config.encounterCount !== enemies.length) {
+      throw new AppError("Expedition snapshot does not match its stored run state.", "INVALID_EXPEDITION_SNAPSHOT", 500);
+    }
+    const enemyRank = expeditionRankSchema.safeParse(enemy.rank);
+    if (!enemyRank.success) {
+      throw new AppError("Standard expeditions cannot contain Boss enemies.", "INVALID_EXPEDITION_SNAPSHOT", 500);
+    }
     const savedPlayer = { ...playerSnapshot, remainingHp: instance.currentHp };
     const result = runCombat({
       combatId: `activity-combat-${instance.id}-${index}`,
@@ -735,9 +1444,41 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
       preserveRemainingHp: true,
     });
     const victory = result.status === "VICTORY";
-    await tx.combatRecord.create({
-      data: {
+    const completionBonus = scaledCompletionBonus(
+      config.completionBonus,
+      config.templateCompletionBonusMultiplier * config.profile.completionBonusMultiplier,
+    );
+    const baseEncounterXp = Math.round((enemy.xpReward ?? config.rewards.xpPerEnemy) * config.profile.rewardMultiplier);
+    const baseEncounterGold = Math.round((enemy.goldReward ?? config.rewards.goldPerEnemy) * config.profile.rewardMultiplier);
+    const encounterXp = victory ? baseEncounterXp : failedEncounterXp(baseEncounterXp);
+    const encounterGold = victory ? baseEncounterGold : 0;
+    const nextIndex = index + 1;
+    const loses = !victory;
+    const finished = loses || nextIndex >= config.encounterCount;
+    const eligibleDrops = victory
+      ? [
+          ...config.rewards.itemDrops,
+          ...(finished ? config.completionItemDrops : []),
+        ]
+      : [];
+    const encounterItems = victory
+      ? itemDropsForEncounter(instance.seed, index, eligibleDrops, {
+          enemyTemplateId: enemy.templateId,
+          rank: enemyRank.data,
+          difficulty,
+          profile: config.profile,
+        })
+      : [];
+    const completionItems = finished && victory
+      ? completionBonus.items
+      : [];
+    const createdCombat = await tx.combatRecord.createMany({
+      data: [{
         id: result.combatId,
+        characterId,
+        encounterType: "EXPEDITION",
+        encounterId: encounter.id,
+        enemyTemplateId: enemy.templateId,
         combatType: result.combatType,
         status: result.status,
         seed: result.seed,
@@ -747,11 +1488,49 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
         snapshots: asJson(result.initialCombatantSnapshots),
         finalStates: asJson(result.finalCombatantStates),
         combatLog: asJson(result.combatLog),
+        rewards: asJson({ xp: encounterXp, gold: encounterGold, items: encounterItems }),
         rewardClaimed: true,
         claimedAt: now,
+        completedAt: now,
         createdAt: new Date(result.createdAt),
-      },
+      }],
+      skipDuplicates: true,
     });
+    if (createdCombat.count === 0) return false;
+    await grantActivityXpAndGold(
+      tx,
+      characterId,
+      `expedition:${instance.id}:encounter:${index}`,
+      encounterXp,
+      encounterGold,
+    );
+    if (finished && victory) {
+      await grantActivityXpAndGold(
+        tx,
+        characterId,
+        `expedition:${instance.id}:completion`,
+        completionBonus.xp,
+        completionBonus.gold,
+      );
+    }
+    const itemRewards = [...encounterItems, ...completionItems];
+    const storedItems = await storeExpeditionItems(
+      tx,
+      characterId,
+      instance.id,
+      itemRewards,
+      enemy.encounterLevel,
+      now,
+    );
+    for (const item of storedItems.acquired) {
+      await recordQuestEvent(tx, {
+        characterId,
+        sourceKey: `expedition-item:${instance.id}:${item.rewardId}`,
+        eventType: "item.acquired",
+        targetId: item.templateId,
+        metadata: { expeditionId: instance.id },
+      });
+    }
     await tx.expeditionEncounter.update({
       where: { id: encounter.id },
       data: {
@@ -762,25 +1541,17 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
     });
 
     const nextResults = [...oldResults, result];
-    const nextIndex = index + 1;
     const nextHp = result.finalCombatantStates[0].remainingHp;
-    const loses = !victory;
-    const finished = loses || nextIndex >= instance.template.encounterCount;
     const nextStatus = loses ? "FAILED" : finished ? "COMPLETED" : "ACTIVE";
-    const rewardsConfig = expeditionRewardsSchema.safeParse(instance.template.rewards);
-    const completionBonus = parseActivityRewards(instance.template.completionBonus);
-    if (!rewardsConfig.success) {
-      throw new AppError("Expedition reward configuration is invalid.", "INVALID_EXPEDITION_CONFIGURATION", 500);
-    }
     const nextSummary = {
-      xp: summary.xp + (victory ? (enemy.xpReward || rewardsConfig.data.xpPerEnemy) : 0)
-        + (finished && !loses ? completionBonus.xp : 0),
-      gold: summary.gold + (victory ? (enemy.goldReward || rewardsConfig.data.goldPerEnemy) : 0)
-        + (finished && !loses ? completionBonus.gold : 0),
+      xp: summary.xp + encounterXp
+        + (finished && victory ? completionBonus.xp : 0),
+      gold: summary.gold + encounterGold
+        + (finished && victory ? completionBonus.gold : 0),
       items: [
         ...summary.items,
-        ...(victory ? itemDropsForEncounter(instance.seed, index, rewardsConfig.data.itemDrops) : []),
-        ...(finished && !loses ? completionBonus.items : []),
+        ...encounterItems,
+        ...completionItems,
       ],
     };
     if (victory) {
@@ -803,52 +1574,89 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
     }
 
     const completedAt = finished ? now : null;
-    const nextEncounterAt = finished
-      ? null
-      : new Date(encounter.scheduledAt.getTime() + instance.template.encounterIntervalSeconds * 1000);
+    const nextEncounter = finished ? null : await tx.expeditionEncounter.findUnique({
+      where: { expeditionId_index: { expeditionId: instance.id, index: nextIndex } },
+      select: { id: true, durationSeconds: true },
+    });
+    if (!finished && !nextEncounter) {
+      throw new AppError("The next expedition encounter is missing.", "INVALID_EXPEDITION_STATE", 500);
+    }
+    let nextEncounterAt: Date | null = null;
+    if (nextEncounter) {
+      nextEncounterAt = new Date(now.getTime() + nextEncounter.durationSeconds * 1000);
+      await tx.expeditionEncounter.update({
+        where: { id: nextEncounter.id },
+        data: { scheduledAt: nextEncounterAt },
+      });
+      let futureAt = nextEncounterAt;
+      for (let futureIndex = nextIndex + 1; futureIndex < config.encounterCount; futureIndex += 1) {
+        const future = await tx.expeditionEncounter.findUnique({
+          where: { expeditionId_index: { expeditionId: instance.id, index: futureIndex } },
+          select: { id: true, durationSeconds: true },
+        });
+        if (!future) throw new AppError("A future expedition encounter is missing.", "INVALID_EXPEDITION_STATE", 500);
+        futureAt = new Date(futureAt.getTime() + future.durationSeconds * 1000);
+        await tx.expeditionEncounter.update({
+          where: { id: future.id },
+          data: { scheduledAt: futureAt },
+        });
+      }
+    }
+    const rewardStorage = await tx.activityRewardStorage.findUnique({
+      where: { characterId_activityId: { characterId, activityId: instance.id } },
+      select: { claimed: true },
+    });
+    const rewardsClaimed = !rewardStorage || rewardStorage.claimed;
     await tx.expeditionInstance.update({
       where: { id: instance.id },
       data: {
         status: nextStatus,
         currentEncounterIndex: nextIndex,
-        currentHp: finished ? instance.currentHp : nextHp,
+        currentHp: finished ? playerSnapshot.maximumHp : nextHp,
         nextEncounterAt,
         completedAt,
+        claimedAt: finished && rewardsClaimed ? now : null,
         combatResults: asJson(nextResults),
         rewardSummary: asJson(nextSummary),
       },
     });
 
+    if (finished && victory) {
+      const currentCharacter = await tx.character.findUnique({
+        where: { id: characterId },
+        select: { level: true },
+      });
+      if (!currentCharacter) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+      await createOrReuseExpeditionOffer(
+        tx,
+        characterId,
+        instance.template.locationId,
+        currentCharacter.level,
+        now,
+        true,
+      );
+    }
     if (finished) {
-      let storageId: string | null = null;
-      if (nextSummary.xp > 0 || nextSummary.gold > 0 || nextSummary.items.length > 0) {
-        const reward = await createActivityRewardStorage(
-          tx,
-          characterId,
-          instance.id,
-          nextSummary,
-          instance.playerSnapshot && typeof instance.playerSnapshot === "object"
-            ? Number((instance.playerSnapshot as { level?: number }).level ?? enemy.encounterLevel)
-            : enemy.encounterLevel,
-        );
-        storageId = reward.storage.id;
-      }
       await tx.activityQueueEntry.updateMany({
         where: { characterId, resultId: instance.id, status: "ACTIVE" },
         data: {
           status: nextStatus,
           completedAt: now,
-          rewardClaimedAt: storageId ? null : now,
+          rewardClaimedAt: rewardsClaimed ? now : null,
         },
       });
     }
     return true;
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted })).catch((error: unknown) => {
+    if (isRetryableTransactionConflict(error)) {
+      throw new AppError("Encounter resolution conflicted with another request. Retry safely.", "CONFLICT", 409);
+    }
+    throw error;
+  });
 }
 
-export async function resolveDueActivities() {
+export async function resolveDueActivities(now = new Date()) {
   const { character } = await requireCharacter();
-  const now = new Date();
   const active = await prisma.expeditionInstance.findMany({
     where: { characterId: character.id, status: "ACTIVE", nextEncounterAt: { lte: now } },
     select: { id: true },
@@ -859,11 +1667,49 @@ export async function resolveDueActivities() {
       // Resolve overdue encounters from their server-scheduled timestamps.
     }
   }
-  await prisma.$transaction(async (tx) => {
-    await lockCharacter(tx, character.id);
-    await startNextActivity(tx, character.id, new Date());
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  try {
+    await prisma.$transaction(async (tx) => {
+      await lockCharacter(tx, character.id);
+      await startNextActivity(tx, character.id, now);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") {
+      throw new AppError("Activity resolution conflicted with another request. Retry safely.", "CONFLICT", 409);
+    }
+    throw error;
+  }
   return readActivityQueue(character.id);
+}
+
+export async function resolveScheduledActivities(now = new Date()) {
+  assertPersistentActivities();
+  const due = await prisma.expeditionInstance.findMany({
+    where: { status: "ACTIVE", nextEncounterAt: { lte: now } },
+    select: { id: true, characterId: true },
+    orderBy: [{ nextEncounterAt: "asc" }, { id: "asc" }],
+    take: 100,
+  });
+  let resolvedEncounters = 0;
+  for (const expedition of due) {
+    while (await resolveOneDueEncounter(expedition.characterId, expedition.id, now)) {
+      resolvedEncounters += 1;
+    }
+  }
+
+  const queuedCharacters = await prisma.activityQueueEntry.findMany({
+    where: { status: "QUEUED", activityType: "EXPEDITION" },
+    select: { characterId: true },
+    distinct: ["characterId"],
+    orderBy: { characterId: "asc" },
+    take: 100,
+  });
+  for (const { characterId } of queuedCharacters) {
+    await retryTransientTransaction(() => prisma.$transaction(async (tx) => {
+      await lockCharacter(tx, characterId);
+      await startNextActivity(tx, characterId, now);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+  }
+  return { resolvedEncounters, dueExpeditions: due.length, checkedQueues: queuedCharacters.length };
 }
 
 export async function getActivityReport(activityId: string): Promise<ActivityReport> {
@@ -904,6 +1750,23 @@ export async function claimStoredActivityRewards(activityId: string) {
   }
   const { character } = await requireCharacter();
   return prisma.$transaction(async (tx) => {
+    const bossReport = await tx.combatRecord.findFirst({
+      where: { id: activityId, characterId: character.id, encounterType: "BOSS", status: "VICTORY" },
+      select: { id: true },
+    });
+    if (bossReport) {
+      const result = await claimActivityRewardStorage(tx, character.id, `boss:${bossReport.id}`);
+      for (const item of result.items) {
+        await recordQuestEvent(tx, {
+          characterId: character.id,
+          sourceKey: `activity-reward:${result.storageId}:${item.rewardId}`,
+          eventType: "item.acquired",
+          targetId: item.templateId,
+        });
+      }
+      return result;
+    }
+
     const instance = await tx.expeditionInstance.findFirst({
       where: { id: activityId, characterId: character.id },
       select: { id: true, status: true },
