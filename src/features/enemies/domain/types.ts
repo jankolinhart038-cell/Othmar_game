@@ -38,6 +38,7 @@ export type EnemyTemplate = {
   abilities?: CombatAbility[];
   bossPhases?: BossPhase[];
   locationSlug?: string | null;
+  storyQuestSlug?: string | null;
   isStoryBoss?: boolean;
   failureCooldownSeconds?: number;
   difficulty: number;

@@ -7,20 +7,30 @@ import type { EquipmentSlot, ItemRarity, ItemTemplate } from "../domain/types";
 import type { InventoryDto, ItemDto } from "../contracts/item";
 import { toItemTemplate } from "./prisma-item-mapping";
 import { recordQuestEvent } from "@/features/activities/application/quest-service";
+import { INVENTORY_STARTING_CAPACITY, nextInventoryExpansion } from "../domain/inventory-capacity";
 
 const equipmentSlots: EquipmentSlot[] = [
   "HELMET", "CHEST", "WEAPON", "OFF_HAND", "PANTS", "GLOVES", "BOOTS",
   "SPECIAL_1", "SPECIAL_2", "SPECIAL_3",
 ];
 
+
 export function validateOperationKey(operationKey: string) {
   if (typeof operationKey !== "string" || operationKey.trim().length === 0) {
     throw new AppError("Operation id is required.", "INVALID_OPERATION_ID", 400);
   }
+
   if (operationKey.length > 128) {
     throw new AppError("Operation id is too long.", "INVALID_OPERATION_ID", 400);
   }
   return operationKey;
+}
+
+export async function markNotificationRead(characterId: string, notificationId: string) {
+  await prisma.$executeRaw(Prisma.sql`
+    UPDATE "Notification" SET "readAt" = ${new Date()}
+    WHERE "id" = ${notificationId} AND "characterId" = ${characterId}
+  `);
 }
 
 function stackPropertiesMatch(
@@ -73,7 +83,12 @@ async function buildPersistedInventoryFromGlobal(characterId: string) {
       where: { characterId },
       include: { entries: { include: { item: { include: { template: true } } } } },
     });
-    if (!inventory) return { capacity: 20, entries: [], equipment: {} } satisfies InventoryDto;
+    if (!inventory) return {
+      capacity: INVENTORY_STARTING_CAPACITY,
+      nextExpansion: nextInventoryExpansion(INVENTORY_STARTING_CAPACITY),
+      entries: [],
+      equipment: {},
+    } satisfies InventoryDto;
     return buildPersistedInventory(tx, inventory, characterId);
   });
 }
@@ -115,7 +130,7 @@ function toItemDto(
 async function findInventory(tx: Prisma.TransactionClient, characterId: string) {
   return tx.inventory.upsert({
     where: { characterId },
-    create: { characterId, capacity: 20 },
+    create: { characterId, capacity: INVENTORY_STARTING_CAPACITY },
     update: {},
     include: { entries: { include: { item: { include: { template: true } } } } },
   });
@@ -144,8 +159,14 @@ export async function getPersistedInventory(characterId: string): Promise<Invent
       include: { entries: { include: { item: { include: { template: true } } } } },
     });
     if (!inventory) {
-      return { capacity: 20, entries: [], equipment: {} } satisfies InventoryDto;
+      return {
+        capacity: INVENTORY_STARTING_CAPACITY,
+        nextExpansion: nextInventoryExpansion(INVENTORY_STARTING_CAPACITY),
+        entries: [],
+        equipment: {},
+      } satisfies InventoryDto;
     }
+
     const equipmentRows = await tx.characterEquipment.findMany({
       where: { characterId },
       include: { item: { include: { template: true } } },
@@ -155,6 +176,7 @@ export async function getPersistedInventory(characterId: string): Promise<Invent
       const template = toItemTemplate(row.item.template);
       equipment[row.slot] = toItemDto(row.item, template, 1, null, row.slot);
     }
+
     const entries = inventory.entries.map((entry) =>
       toItemDto(
         entry.item,
@@ -164,8 +186,191 @@ export async function getPersistedInventory(characterId: string): Promise<Invent
         null,
       ),
     );
-    return { capacity: inventory.capacity, entries, equipment };
+    return {
+      capacity: inventory.capacity,
+      nextExpansion: nextInventoryExpansion(inventory.capacity),
+      entries,
+      equipment,
+    };
   });
+}
+
+export async function expandPersistedInventory(characterId: string, operationKey: string) {
+  const key = validateOperationKey(operationKey);
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw(Prisma.sql`
+      SELECT "id" FROM "Character" WHERE "id" = ${characterId} FOR UPDATE
+    `);
+    const existing = await tx.shopTransaction.findUnique({ where: { operationKey: key } });
+    if (existing) {
+      if (existing.characterId !== characterId || (existing.type as string) !== "EXPANSION") {
+        throw new AppError("Operation key conflicts with an existing operation.", "OPERATION_CONFLICT", 409);
+      }
+      return buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
+    }
+    const character = await tx.character.findUnique({ where: { id: characterId }, select: { goldMinor: true } });
+    if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+    const inventory = await findInventory(tx, characterId);
+    const expansion = nextInventoryExpansion(inventory.capacity);
+    if (!expansion) throw new AppError("Inventory capacity is already maximum.", "CAPACITY_MAXIMUM", 409);
+    if (character.goldMinor < expansion.goldCost) {
+      throw new AppError("Insufficient gold.", "INSUFFICIENT_GOLD", 402);
+    }
+    const capacityBefore = inventory.capacity;
+    const capacityAfter = capacityBefore + expansion.slots;
+    await tx.character.update({
+      where: { id: characterId },
+      data: { goldMinor: character.goldMinor - expansion.goldCost },
+    });
+    await tx.inventory.update({
+      where: { characterId },
+      data: { capacity: capacityAfter },
+    });
+    await tx.shopTransaction.create({
+      data: {
+        characterId,
+        type: "EXPANSION" as never,
+        operationKey: key,
+        quantity: expansion.slots,
+        amount: expansion.goldCost,
+        currencyBefore: character.goldMinor,
+        currencyAfter: character.goldMinor - expansion.goldCost,
+        templateSnapshot: { type: "INVENTORY_EXPANSION", slots: expansion.slots },
+        parametersSnapshot: { capacityBefore, capacityAfter },
+      },
+    });
+    return buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+}
+
+export async function getTemporaryStorage(characterId: string) {
+  const now = new Date();
+  const expired = await prisma.$queryRaw<Array<{ itemInstanceId: string }>>(Prisma.sql`
+    SELECT "itemInstanceId" FROM "TemporaryStorageItem"
+    WHERE "characterId" = ${characterId} AND "expiresAt" <= ${now}
+  `);
+  if (expired.length > 0) {
+    await prisma.$executeRaw(Prisma.sql`
+      DELETE FROM "TemporaryStorageItem"
+      WHERE "characterId" = ${characterId} AND "expiresAt" <= ${now}
+    `);
+    await prisma.$executeRaw(Prisma.sql`
+      DELETE FROM "ItemInstance"
+      WHERE "id" IN (${Prisma.join(expired.map((row) => row.itemInstanceId))})
+    `);
+  }
+  const rows = await prisma.$queryRaw<Array<{
+    itemInstanceId: string;
+    depositedAt: Date;
+    expiresAt: Date;
+    rarity: string;
+    itemLevel: number;
+    generatedBaseStats: unknown;
+    generatedAffixes: unknown;
+    templateId: string;
+    name: string;
+    description: string;
+    category: string;
+    type: string;
+    equipmentSlot: string | null;
+    handType: string | null;
+    stackable: boolean;
+    requiredLevel: number;
+    baseBuyPrice: number;
+    baseSellPrice: number;
+  }>>(Prisma.sql`
+    SELECT ts."itemInstanceId", ts."depositedAt", ts."expiresAt",
+      ii."rarity", ii."itemLevel", ii."generatedBaseStats", ii."generatedAffixes",
+      it."id" AS "templateId", it."name", it."description", it."category", it."type",
+      it."equipmentSlot", it."handType", it."stackable", it."requiredLevel",
+      it."baseBuyPrice", it."baseSellPrice"
+    FROM "TemporaryStorageItem" ts
+    JOIN "ItemInstance" ii ON ii."id" = ts."itemInstanceId"
+    JOIN "ItemTemplate" it ON it."id" = ii."templateId"
+    WHERE ts."characterId" = ${characterId} AND ts."expiresAt" > ${now}
+    ORDER BY ts."depositedAt" ASC
+  `);
+  return rows.map((row) => ({
+    id: row.itemInstanceId,
+    templateId: row.templateId,
+    name: row.name,
+    description: row.description,
+    category: row.category,
+    type: row.type,
+    rarity: row.rarity,
+    itemLevel: row.itemLevel,
+    requiredLevel: row.requiredLevel,
+    equipmentSlot: row.equipmentSlot,
+    handType: row.handType,
+    baseStats: row.generatedBaseStats,
+    affixes: row.generatedAffixes,
+    quantity: 1,
+    stackable: row.stackable,
+    slotIndex: null,
+    equippedSlot: null,
+    baseBuyPrice: row.baseBuyPrice,
+    baseSellPrice: row.baseSellPrice,
+    depositedAt: row.depositedAt.toISOString(),
+    expiresAt: row.expiresAt.toISOString(),
+  }));
+}
+
+export async function claimTemporaryStorageItem(characterId: string, itemInstanceId: string) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw(Prisma.sql`
+      SELECT "id" FROM "Character" WHERE "id" = ${characterId} FOR UPDATE
+    `);
+    const stored = await tx.$queryRaw<Array<{ characterId: string; expiresAt: Date }>>(Prisma.sql`
+      SELECT "characterId", "expiresAt" FROM "TemporaryStorageItem"
+      WHERE "itemInstanceId" = ${itemInstanceId}
+    `);
+    if (stored.length !== 1 || stored[0].characterId !== characterId) {
+      throw new AppError("Temporary storage item not found.", "TEMP_ITEM_NOT_FOUND", 404);
+    }
+    if (stored[0].expiresAt <= new Date()) {
+      throw new AppError("Temporary storage item has expired.", "TEMP_ITEM_EXPIRED", 409);
+    }
+    const inventory = await findInventory(tx, characterId);
+    if (inventory.entries.length >= inventory.capacity) {
+      throw new AppError("Free inventory space before claiming this item.", "INVENTORY_FULL", 409);
+    }
+    const occupied = new Set(inventory.entries.map((entry) => entry.slotIndex));
+    let slotIndex = 0;
+    while (occupied.has(slotIndex)) slotIndex += 1;
+    await tx.inventoryEntry.create({
+      data: { inventoryId: inventory.id, itemInstanceId, quantity: 1, slotIndex },
+    });
+    await tx.$executeRaw(Prisma.sql`
+      DELETE FROM "TemporaryStorageItem" WHERE "itemInstanceId" = ${itemInstanceId}
+    `);
+    await tx.activityReward.updateMany({
+      where: { itemInstanceId, claimed: false },
+      data: { claimed: true },
+    });
+    return buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+}
+
+export async function getNotifications(characterId: string) {
+  const now = new Date();
+  const rows = await prisma.$queryRaw<Array<{ id: string; type: string; itemInstanceId: string | null; dueAt: Date }>>(Prisma.sql`
+    SELECT "id", "type", "itemInstanceId", "dueAt" FROM "Notification"
+    WHERE "characterId" = ${characterId} AND "dueAt" <= ${now} AND "readAt" IS NULL
+    ORDER BY "dueAt" ASC
+  `);
+  if (rows.length > 0) {
+    await prisma.$executeRaw(Prisma.sql`
+      UPDATE "Notification" SET "deliveredAt" = ${now}
+      WHERE "id" IN (${Prisma.join(rows.map((row) => row.id))})
+    `);
+  }
+
+  return rows.map((row) => ({
+    id: row.id,
+    type: row.type,
+    itemInstanceId: row.itemInstanceId,
+    dueAt: row.dueAt.toISOString(),
+  }));
 }
 
 export async function purchasePersistedItem(characterId: string, templateId: string, operationKey: string) {
@@ -529,5 +734,85 @@ async function buildPersistedInventory(tx: Prisma.TransactionClient, inventory: 
   const entries = inventory.entries.map((entry) =>
     toItemDto(entry.item, toItemTemplate(entry.item.template), entry.quantity, entry.slotIndex, null),
   );
-  return { capacity: inventory.capacity, entries, equipment } satisfies InventoryDto;
+  return {
+    capacity: inventory.capacity,
+    nextExpansion: nextInventoryExpansion(inventory.capacity),
+    entries,
+    equipment,
+  } satisfies InventoryDto;
+}
+
+export async function sellPersistedItems(
+  characterId: string,
+  itemInstanceIds: string[],
+  operationKey: string,
+) {
+  const key = validateOperationKey(operationKey);
+  const uniqueIds = [...new Set(itemInstanceIds)];
+  if (uniqueIds.length === 0) throw new AppError("Select at least one item.", "INVALID_SALE", 400);
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.shopTransaction.findUnique({ where: { operationKey: key } });
+    if (existing) {
+      if (existing.characterId !== characterId || existing.type !== "SALE") {
+        throw new AppError("Operation key conflicts with an existing operation.", "OPERATION_CONFLICT", 409);
+      }
+      const parameters = existing.parametersSnapshot as { itemInstanceIds?: string[] } | null;
+      if (JSON.stringify(parameters?.itemInstanceIds ?? []) !== JSON.stringify(uniqueIds)) {
+        throw new AppError("Operation key was used with different parameters.", "OPERATION_CONFLICT", 409);
+      }
+      return buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
+    }
+    const equipped = await tx.characterEquipment.findMany({
+      where: { itemInstanceId: { in: uniqueIds } },
+      select: { itemInstanceId: true },
+    });
+    if (equipped.length > 0) throw new AppError("Unequip all selected items before selling.", "ITEM_EQUIPPED", 409);
+    const entries = await tx.inventoryEntry.findMany({
+      where: { itemInstanceId: { in: uniqueIds }, inventory: { characterId } },
+      include: { item: { include: { template: true } } },
+    });
+    if (entries.length !== uniqueIds.length) {
+      throw new AppError("A selected item is not owned or is in temporary storage.", "ITEM_NOT_FOUND", 404);
+    }
+    const templates = entries.map((entry) => toItemTemplate(entry.item.template));
+    const total = templates.reduce((sum, template) => sum + template.baseSellPrice, 0);
+    const character = await tx.character.findUnique({ where: { id: characterId }, select: { goldMinor: true } });
+    if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+    if (character.goldMinor > 2_147_483_647 - total) {
+      throw new AppError("Gold balance limit exceeded.", "CURRENCY_LIMIT", 409);
+    }
+    for (const entry of entries) {
+      if (entry.quantity > 1) {
+        await tx.inventoryEntry.update({ where: { id: entry.id }, data: { quantity: entry.quantity - 1 } });
+      } else {
+        await tx.inventoryEntry.delete({ where: { id: entry.id } });
+        await tx.itemInstance.delete({ where: { id: entry.itemInstanceId } });
+      }
+    }
+    await tx.character.update({
+      where: { id: characterId },
+      data: { goldMinor: { increment: total } },
+    });
+    await tx.shopTransaction.create({
+      data: {
+        characterId,
+        type: "SALE",
+        operationKey: key,
+        quantity: uniqueIds.length,
+        amount: total,
+        currencyBefore: character.goldMinor,
+        currencyAfter: character.goldMinor + total,
+        templateSnapshot: { type: "BULK_SALE", itemIds: uniqueIds },
+        itemSnapshot: {
+          items: entries.map((entry) => ({
+            itemInstanceId: entry.itemInstanceId,
+            templateId: entry.item.templateId,
+            sellValue: toItemTemplate(entry.item.template).baseSellPrice,
+          })),
+        },
+        parametersSnapshot: { itemInstanceIds: uniqueIds },
+      },
+    });
+    return buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 }

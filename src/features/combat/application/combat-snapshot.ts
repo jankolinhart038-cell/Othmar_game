@@ -128,6 +128,28 @@ export async function buildCombatSnapshot(
     where: { characterId: character.id },
     include: { item: { include: { template: true } } },
   });
+  return buildCombatSnapshotWithEquipment(character, equipmentRows);
+}
+
+export function buildCombatSnapshotWithEquipment(
+  character: CombatCharacter,
+  equipmentRows: Array<{
+    slot: "HELMET" | "CHEST" | "WEAPON" | "OFF_HAND" | "PANTS" | "GLOVES" | "BOOTS" | "SPECIAL_1" | "SPECIAL_2" | "SPECIAL_3";
+    item: {
+      generatedBaseStats: unknown;
+      generatedAffixes: unknown;
+      template: {
+        id: string;
+        name: string;
+        damageType: string | null;
+        primaryAttribute: string | null;
+        minDamage: number | null;
+        maxDamage: number | null;
+        imagePath: string | null;
+      };
+    };
+  }>,
+): CombatSnapshot {
   const items = equipmentRows.map((row) => row.item);
   const attributes = baseAttributes(character, items);
   const derived = calculateDerivedStats(attributes);

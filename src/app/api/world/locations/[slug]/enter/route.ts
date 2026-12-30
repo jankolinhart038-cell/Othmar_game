@@ -8,12 +8,6 @@ export async function POST(_request: Request, context: { params: Promise<{ slug:
   try {
     const { slug } = await context.params;
     const location = await getWorldLocation(slug);
-    if (!location.unlocked) {
-      return NextResponse.json(
-        { message: "This location is locked.", requirements: location.requirementStatus },
-        { status: 403 },
-      );
-    }
     await recordLocationVisit(location.id);
     return NextResponse.json({
       slug: location.id,

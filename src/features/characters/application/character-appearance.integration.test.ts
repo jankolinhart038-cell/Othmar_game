@@ -5,7 +5,7 @@ import { prisma } from "@/infrastructure/database/client";
 import { calculateDerivedStats } from "../domain/derived-stats";
 import { getDefaultAppearance, type CharacterAppearance } from "../domain/appearance";
 import { initialAttributes } from "../domain/attributes";
-import { createCharacter, getCharacter } from "./character-service";
+import { allocateAttributePoints, createCharacter, getCharacter } from "./character-service";
 import { assertSafeIntegrationDatabaseEnvironment } from "@/features/items/infrastructure/test-database-safety";
 
 vi.mock("@/infrastructure/auth/session", () => ({
@@ -25,6 +25,7 @@ describe.sequential("PostgreSQL character appearance persistence", () => {
   let userIds: string[] = [];
   let firstSession: SessionPayload;
   let legacySession: SessionPayload;
+  let allocSession: SessionPayload;
   let suffix = "";
 
   beforeAll(async () => {
@@ -44,7 +45,14 @@ describe.sequential("PostgreSQL character appearance persistence", () => {
           name: "Legacy Appearance Test",
         },
       });
-      return [first, legacy] as const;
+      const alloc = await tx.user.create({
+        data: {
+          email: `alloc-${suffix}@character-test.invalid`,
+          passwordHash: "test",
+          name: "Alloc Test",
+        },
+      });
+      return [first, legacy, alloc] as const;
     });
 
     userIds = users.map((user) => user.id);
@@ -59,6 +67,12 @@ describe.sequential("PostgreSQL character appearance persistence", () => {
       role: "PLAYER",
       email: users[1].email,
       name: users[1].name,
+    };
+    allocSession = {
+      sub: users[2].id,
+      role: "PLAYER",
+      email: users[2].email,
+      name: users[2].name,
     };
   });
 
@@ -111,5 +125,39 @@ describe.sequential("PostgreSQL character appearance persistence", () => {
 
     const reloaded = await getCharacter();
     expect(reloaded?.appearance).toEqual(getDefaultAppearance("MORVATH"));
+  });
+
+  it("does not overspend attribute points under concurrent equal-point requests", async () => {
+    getSessionMock.mockResolvedValue(allocSession);
+    const created = await createCharacter({
+      name: `Alloc${suffix.slice(-10).replace(/[^A-Za-z0-9]/g, "")}`,
+      race: "VALKOR",
+      appearance: getDefaultAppearance("VALKOR"),
+    });
+    await prisma.character.update({
+      where: { id: created.id },
+      data: { level: 2, unspentAttributePoints: 5 },
+    });
+
+    const request = (attribute: "strength" | "agility") =>
+      allocateAttributePoints({ attribute, points: 5 });
+    const outcomes = await Promise.allSettled([request("strength"), request("agility")]);
+    const fulfilled = outcomes.filter((outcome): outcome is PromiseFulfilledResult<Awaited<ReturnType<typeof allocateAttributePoints>>> => outcome.status === "fulfilled");
+    const rejected = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
+
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(["INVALID_ALLOCATION", "ALLOCATION_CONFLICT"]).toContain(rejected[0].reason?.code);
+
+    const final = await prisma.character.findUniqueOrThrow({ where: { id: created.id } });
+    expect(final.unspentAttributePoints).toBe(0);
+    expect(final.strength + final.agility + final.intelligence + final.endurance + final.luck).toBe(55);
+    expect(final.intelligence).toBe(10);
+    expect(final.endurance).toBe(10);
+    expect(final.luck).toBe(10);
+    const events = await prisma.characterEvent.findMany({
+      where: { characterId: created.id, type: "ATTRIBUTE_POINTS_ALLOCATED" },
+    });
+    expect(events).toHaveLength(1);
   });
 });

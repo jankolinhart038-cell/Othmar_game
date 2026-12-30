@@ -3,7 +3,16 @@ import { z } from "zod";
 import { prisma } from "@/infrastructure/database/client";
 import { AppError } from "@/shared/errors/app-error";
 import type { QuestObjective, QuestObjectiveType } from "../domain/types";
-import { createActivityRewardStorage, claimActivityRewardStorage, parseActivityRewards } from "./activity-rewards";
+import {
+  claimActivityRewardStorage,
+  createActivityRewardStorage,
+  isRetryableTransactionConflict,
+  parseActivityRewards,
+  retryTransientTransaction,
+} from "./activity-rewards";
+import { assertActivityQueueLimit } from "./activity-queue-limits";
+import { assertLocationUnlocked } from "@/features/world/application/location-access";
+import { calculateDerivedStats } from "@/features/characters/domain/derived-stats";
 
 const objectiveSchema = z.object({
   type: z.enum(["EXPEDITIONS_COMPLETED", "ENEMY_DEFEATED", "ITEM_ACQUIRED"]),
@@ -51,6 +60,85 @@ function eventMatchesObjective(
     && (!objective.targetId || objective.targetId === event.targetId);
 }
 
+export async function syncQuestQueueEntries(
+  tx: Prisma.TransactionClient,
+  characterId: string,
+) {
+  const [progressRecords, questEntries, maxPosition] = await Promise.all([
+    tx.questProgress.findMany({
+      where: { characterId },
+      orderBy: [{ acceptedAt: "asc" }, { id: "asc" }],
+    }),
+    tx.activityQueueEntry.findMany({
+      where: { characterId, activityType: "QUEST" },
+      orderBy: [{ position: "asc" }],
+    }),
+    tx.activityQueueEntry.aggregate({
+      where: { characterId },
+      _max: { position: true },
+    }),
+  ]);
+  let nextPosition = (maxPosition._max.position ?? -1) + 1;
+  const keepIds = new Set<string>();
+
+  for (const progress of progressRecords) {
+    const status = progress.status === "ACTIVE"
+      ? "ACTIVE"
+      : progress.status === "FAILED"
+        ? "FAILED"
+        : "COMPLETED";
+    const [existing, ...duplicates] = questEntries.filter((entry) =>
+      entry.activityId === progress.questId,
+    );
+    if (duplicates.length > 0) {
+      await tx.activityQueueEntry.deleteMany({
+        where: { id: { in: duplicates.map((entry) => entry.id) } },
+      });
+    }
+    if (!existing) {
+      await tx.activityQueueEntry.create({
+        data: {
+          characterId,
+          activityType: "QUEST",
+          activityId: progress.questId,
+          position: nextPosition,
+          status,
+          scheduledAt: progress.acceptedAt,
+          startedAt: progress.acceptedAt,
+          completedAt: progress.completedAt,
+          rewardClaimedAt: progress.claimedAt,
+        },
+      });
+      nextPosition += 1;
+      continue;
+    }
+    keepIds.add(existing.id);
+    if (
+      existing.status !== status
+      || existing.startedAt?.getTime() !== progress.acceptedAt.getTime()
+      || existing.completedAt?.getTime() !== progress.completedAt?.getTime()
+      || existing.rewardClaimedAt?.getTime() !== progress.claimedAt?.getTime()
+    ) {
+      await tx.activityQueueEntry.update({
+        where: { id: existing.id },
+        data: {
+          status,
+          startedAt: existing.startedAt ?? progress.acceptedAt,
+          completedAt: progress.completedAt,
+          rewardClaimedAt: progress.claimedAt,
+        },
+      });
+    }
+  }
+
+  const staleIds = questEntries
+    .filter((entry) => !keepIds.has(entry.id))
+    .map((entry) => entry.id);
+  if (staleIds.length > 0) {
+    await tx.activityQueueEntry.deleteMany({ where: { id: { in: staleIds } } });
+  }
+}
+
 export async function recordQuestEvent(
   tx: Prisma.TransactionClient,
   input: z.input<typeof eventSchema>,
@@ -59,6 +147,7 @@ export async function recordQuestEvent(
   await tx.$queryRaw(Prisma.sql`
     SELECT "id" FROM "Character" WHERE "id" = ${event.characterId} FOR UPDATE
   `);
+  await syncQuestQueueEntries(tx, event.characterId);
   const inserted = await tx.questEvent.createMany({
     data: [{
       characterId: event.characterId,
@@ -108,15 +197,53 @@ export async function recordQuestEvent(
       progressRecord.quest.rewards,
       progressRecord.quest.encounterLevel,
     );
+    const completedAt = new Date();
     await tx.questProgress.update({
       where: { id: progressRecord.id },
       data: {
         status: "COMPLETED",
         progress: counts,
-        completedAt: new Date(),
+        completedAt,
         rewardStorageId: reward.storage.id,
       },
     });
+    await tx.activityQueueEntry.updateMany({
+      where: {
+        characterId: event.characterId,
+        activityType: "QUEST",
+        activityId: progressRecord.questId,
+        status: { in: ["ACTIVE", "QUEUED"] },
+      },
+      data: { status: "COMPLETED", completedAt },
+    });
+    const character = await tx.character.findUnique({
+      where: { id: event.characterId },
+      select: { strength: true, agility: true, intelligence: true, endurance: true, luck: true },
+    });
+    if (character) {
+      await tx.character.update({
+        where: { id: event.characterId },
+        data: { currentHp: calculateDerivedStats(character).maximumHp },
+      });
+    }
+    if (progressRecord.quest.slug === "p1") {
+      const pit = await tx.location.findUnique({
+        where: { slug: "pit-of-oaths" },
+        select: { id: true },
+      });
+      if (pit) {
+        await tx.characterLocationUnlock.upsert({
+          where: {
+            characterId_locationId: {
+              characterId: event.characterId,
+              locationId: pit.id,
+            },
+          },
+          create: { characterId: event.characterId, locationId: pit.id },
+          update: {},
+        });
+      }
+    }
   }
   return true;
 }
@@ -183,14 +310,24 @@ export async function acceptQuest(characterId: string, characterLevel: number, q
     await tx.$queryRaw(Prisma.sql`
       SELECT "id" FROM "Character" WHERE "id" = ${characterId} FOR UPDATE
     `);
+    await syncQuestQueueEntries(tx, characterId);
     const quest = await tx.questTemplate.findFirst({
       where: { isActive: true, OR: [{ id: questId }, { slug: questId }] },
+      include: { location: { select: { slug: true } } },
     });
     if (!quest) throw new AppError("Quest not found.", "QUEST_NOT_FOUND", 404);
     const existing = await tx.questProgress.findUnique({
       where: { characterId_questId: { characterId, questId: quest.id } },
     });
     if (existing) return existing;
+    const currentLocation = await tx.character.findUnique({
+      where: { id: characterId },
+      select: { currentLocationSlug: true },
+    });
+    if (currentLocation?.currentLocationSlug !== quest.location.slug) {
+      throw new AppError("Quests can only be accepted from their current location.", "LOCATION_NOT_CURRENT", 409);
+    }
+    await assertLocationUnlocked(tx, characterId, characterLevel, quest.location.slug);
     if (characterLevel < quest.requiredLevel) {
       throw new AppError("Character level is insufficient for this quest.", "QUEST_LEVEL_REQUIRED", 409);
     }
@@ -213,8 +350,9 @@ export async function acceptQuest(characterId: string, characterLevel: number, q
         throw new AppError("Quest prerequisites are not complete.", "QUEST_LOCKED", 409);
       }
     }
+    await assertActivityQueueLimit(tx, characterId, "QUEST");
     const objectives = parseObjectives(quest.objectives);
-    return tx.questProgress.create({
+    const progress = await tx.questProgress.create({
       data: {
         characterId,
         questId: quest.id,
@@ -222,38 +360,61 @@ export async function acceptQuest(characterId: string, characterLevel: number, q
         progress: Object.fromEntries(objectives.map((_, index) => [String(index), 0])),
       },
     });
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    const maxPosition = await tx.activityQueueEntry.aggregate({
+      where: { characterId },
+      _max: { position: true },
+    });
+    await tx.activityQueueEntry.create({
+      data: {
+        characterId,
+        activityType: "QUEST",
+        activityId: quest.id,
+        position: (maxPosition._max.position ?? -1) + 1,
+        status: "ACTIVE",
+        scheduledAt: progress.acceptedAt,
+        startedAt: progress.acceptedAt,
+      },
+    });
+    return progress;
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
 }
 
 export async function claimQuestReward(characterId: string, questId: string) {
-  return prisma.$transaction(async (tx) => {
-    const quest = await tx.questTemplate.findFirst({
-      where: { OR: [{ id: questId }, { slug: questId }] },
-      select: { id: true },
-    });
-    if (!quest) throw new AppError("Quest not found.", "QUEST_NOT_FOUND", 404);
-    const progress = await tx.questProgress.findUnique({
-      where: { characterId_questId: { characterId, questId: quest.id } },
-    });
-    if (!progress || progress.status !== "COMPLETED" || !progress.rewardStorageId) {
-      throw new AppError("Quest reward is not ready to claim.", "QUEST_REWARD_NOT_READY", 409);
-    }
-    const result = await claimActivityRewardStorage(
-      tx,
-      characterId,
-      `quest:${quest.id}`,
-      quest.id,
-    );
-    for (const item of result.items) {
-      await recordQuestEvent(tx, {
-        characterId,
-        sourceKey: `activity-reward:${result.storageId}:${item.rewardId}`,
-        eventType: "item.acquired",
-        targetId: item.templateId,
+  try {
+    return await retryTransientTransaction(() => prisma.$transaction(async (tx) => {
+      const quest = await tx.questTemplate.findFirst({
+        where: { OR: [{ id: questId }, { slug: questId }] },
+        select: { id: true },
       });
+      if (!quest) throw new AppError("Quest not found.", "QUEST_NOT_FOUND", 404);
+      const progress = await tx.questProgress.findUnique({
+        where: { characterId_questId: { characterId, questId: quest.id } },
+      });
+      if (!progress || progress.status !== "COMPLETED" || !progress.rewardStorageId) {
+        throw new AppError("Quest reward is not ready to claim.", "QUEST_REWARD_NOT_READY", 409);
+      }
+      const result = await claimActivityRewardStorage(
+        tx,
+        characterId,
+        `quest:${quest.id}`,
+        quest.id,
+      );
+      for (const item of result.items) {
+        await recordQuestEvent(tx, {
+          characterId,
+          sourceKey: `activity-reward:${result.storageId}:${item.rewardId}`,
+          eventType: "item.acquired",
+          targetId: item.templateId,
+        });
+      }
+      return result;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+  } catch (error) {
+    if (isRetryableTransactionConflict(error)) {
+      throw new AppError("Quest reward claim conflicted with another request. Retry safely.", "CONFLICT", 409);
     }
-    return result;
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    throw error;
+  }
 }
 
 export async function hasCompletedQuest(characterId: string, questId: string) {

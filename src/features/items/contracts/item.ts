@@ -24,6 +24,7 @@ export type ItemDto = {
 
 export type InventoryDto = {
   capacity: number;
+  nextExpansion?: { slots: number; goldCost: number } | null;
   entries: ItemDto[];
   equipment: Partial<Record<EquipmentSlot, ItemDto>>;
 };

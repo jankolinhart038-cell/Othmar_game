@@ -13,7 +13,11 @@ export function calculateDropLevel(characterLevel: number, areaMinLevel: number,
   }
   const min = Math.max(areaMinLevel, characterLevel - 2);
   const max = Math.min(areaMaxLevel, characterLevel + 2);
-  if (min > max) throw new InvalidDropLevelError();
+  if (min > max) {
+    if (characterLevel + 2 < areaMinLevel) return areaMinLevel;
+    if (characterLevel - 2 > areaMaxLevel) return areaMaxLevel;
+    throw new InvalidDropLevelError();
+  }
   return min;
 }
 
@@ -25,7 +29,11 @@ export function generateDropLevel(
 ) {
   const min = Math.max(areaMinLevel, characterLevel - 2);
   const max = Math.min(areaMaxLevel, characterLevel + 2);
-  if (min > max) throw new InvalidDropLevelError();
+  if (min > max) {
+    if (characterLevel + 2 < areaMinLevel) return areaMinLevel;
+    if (characterLevel - 2 > areaMaxLevel) return areaMaxLevel;
+    throw new InvalidDropLevelError();
+  }
   const roll = Math.min(1 - Number.EPSILON, Math.max(0, random()));
   return min + Math.floor(roll * (max - min + 1));
 }

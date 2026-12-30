@@ -20,6 +20,7 @@ export type CharacterDto = {
   unspentAttributePoints: number;
   goldMinor: number;
   ashSeals: number;
+  currentHp: number;
   derivedStats: DerivedStats;
 };
 

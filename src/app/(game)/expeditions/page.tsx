@@ -39,29 +39,58 @@ type ExpeditionView = {
   possibleLoot: Array<{ name: string; rarity: string }>;
 };
 
+type QuestView = {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  location: { slug: string; name: string };
+  requiredLevel: number;
+  state: "AVAILABLE" | "ACTIVE" | "COMPLETED" | "CLAIMED" | "LOCKED";
+  objectives: Array<{
+    type: string;
+    targetId?: string;
+    targetCount: number;
+    label: string;
+    progress: number;
+  }>;
+  rewards: {
+    xp: number;
+    gold: number;
+    items: Array<{ templateId: string; rarity: string; quantity: number }>;
+  };
+  acceptedAt: string | null;
+  completedAt: string | null;
+  claimedAt: string | null;
+};
+
 type QueueEntry = {
   id: string;
   activityType: "QUEST" | "EXPEDITION";
   activityId: string;
   difficulty?: "EASY" | "NORMAL" | "HARD" | "VERY_HARD";
   name: string;
+  locationName: string | null;
   position: number;
   status: string;
   scheduledAt: string;
   startedAt: string | null;
   completedAt: string | null;
+  healingThreshold: number | null;
   resultId: string | null;
   nextEncounterAt: string | null;
   endsAt: string | null;
   currentEncounterIndex: number;
   encounterCount: number | null;
   combatReportIds: string[];
-  pendingItemCount: number;
   rewardSummary: {
     xp: number;
     gold: number;
     items: Array<{ templateId: string; rarity: string; quantity: number }>;
   } | null;
+  pendingXp: number;
+  pendingGold: number;
+  pendingItemCount: number;
   rewardClaimed: boolean;
   claimedAt: string | null;
 };
@@ -69,6 +98,9 @@ type QueueEntry = {
 type CombatReport = {
   id: string;
   name: string;
+  location: string;
+  difficulty: string;
+  encounterCount: number;
   status: "COMPLETED" | "FAILED";
   startedAt: string;
   completedAt: string;
@@ -85,45 +117,83 @@ type CombatReport = {
   reason: string | null;
 };
 
+type ActivityStateBody = {
+  log?: QueueEntry[];
+  scheduled?: QueueEntry[];
+};
+
 function formatRemainingSeconds(targetIso: string | null, nowMs: number) {
   if (!targetIso) return null;
   const diffSeconds = Math.max(0, Math.ceil((new Date(targetIso).getTime() - nowMs) / 1000));
   return diffSeconds;
 }
 
+function isFinished(entry: QueueEntry) {
+  return entry.status === "COMPLETED" || entry.status === "FAILED";
+}
+
+function hasPendingRewards(entry: QueueEntry) {
+  return entry.pendingXp > 0 || entry.pendingGold > 0 || entry.pendingItemCount > 0;
+}
+
+function describeRewards(entry: QueueEntry) {
+  const parts: string[] = [];
+  if (entry.pendingXp > 0) parts.push(`${entry.pendingXp} XP`);
+  if (entry.pendingGold > 0) parts.push(`${entry.pendingGold} gold`);
+  if (entry.pendingItemCount > 0) parts.push(`${entry.pendingItemCount} item(s)`);
+  return parts.length > 0 ? parts.join(" · ") : "No rewards";
+}
+
 export default function ExpeditionsPage() {
   const router = useRouter();
   const [expeditions, setExpeditions] = useState<ExpeditionView[]>([]);
   const [difficultyByOffer, setDifficultyByOffer] = useState<Record<string, ExpeditionView["difficulty"]>>({});
-  const [queue, setQueue] = useState<QueueEntry[]>([]);
+  const [log, setLog] = useState<QueueEntry[]>([]);
+  const [scheduled, setScheduled] = useState<QueueEntry[]>([]);
+  const [availableQuests, setAvailableQuests] = useState<QuestView[]>([]);
+  const [selectedLogEntryId, setSelectedLogEntryId] = useState<string | null>(null);
   const [report, setReport] = useState<CombatReport | null>(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [loading, setLoading] = useState(true);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [offerExpiresAt, setOfferExpiresAt] = useState<string | null>(null);
+  const [healingThreshold, setHealingThreshold] = useState(0.4);
+  const [healingPercent, setHealingPercent] = useState(40);
   const [characterLevel, setCharacterLevel] = useState(1);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const resolvingRef = useRef(false);
+  const loadSeqRef = useRef(0);
+
+  const applyActivityState = useCallback((body: ActivityStateBody) => {
+    if (Array.isArray(body.log)) setLog(body.log);
+    if (Array.isArray(body.scheduled)) setScheduled(body.scheduled);
+  }, []);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const response = await fetch("/api/activities", { cache: "no-store" });
       const body = await response.json();
+      if (seq !== loadSeqRef.current) return;
       if (response.ok) {
         setExpeditions(body.available?.expeditions ?? []);
+        setAvailableQuests(body.available?.quests ?? []);
         setOfferExpiresAt(body.available?.offerExpiresAt ?? null);
         setCharacterLevel(body.available?.characterLevel ?? 1);
-        setQueue(body.queue ?? []);
+        applyActivityState(body);
+        const threshold = typeof body.healingThreshold === "number" ? body.healingThreshold : 0.4;
+        setHealingThreshold(threshold);
+        setHealingPercent(Math.round(threshold * 100));
       } else {
         setError(body.message ?? "Activities could not be loaded.");
       }
     } catch {
-      setError("Could not connect to the activity service.");
+      if (seq === loadSeqRef.current) setError("Could not connect to the activity service.");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, []);
+  }, [applyActivityState]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => void load(), 0);
@@ -140,8 +210,8 @@ export default function ExpeditionsPage() {
         body: JSON.stringify({ action: "resolve" }),
       });
       const body = await response.json();
-      if (response.ok && body.queue) {
-        setQueue(body.queue);
+      if (response.ok) {
+        applyActivityState(body);
         router.refresh();
       }
     } catch {
@@ -149,16 +219,16 @@ export default function ExpeditionsPage() {
     } finally {
       resolvingRef.current = false;
     }
-  }, [router]);
+  }, [applyActivityState, router]);
 
-  const hasActiveExpedition = queue.some((entry) => entry.status === "ACTIVE");
+  const hasActiveExpedition = log.some((entry) => entry.status === "ACTIVE");
 
   useEffect(() => {
     if (!hasActiveExpedition) return;
     const interval = window.setInterval(() => {
       const current = Date.now();
       setNowMs(current);
-      const due = queue.some(
+      const due = log.some(
         (entry) =>
           entry.status === "ACTIVE" &&
           entry.nextEncounterAt &&
@@ -169,7 +239,7 @@ export default function ExpeditionsPage() {
       }
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [hasActiveExpedition, queue, resolveDue]);
+  }, [hasActiveExpedition, log, resolveDue]);
 
   async function scheduleExpedition(activityId: string, difficulty: ExpeditionView["difficulty"]) {
     if (pendingAction) return;
@@ -184,7 +254,7 @@ export default function ExpeditionsPage() {
       });
       const body = await response.json();
       if (response.ok) {
-        setQueue(body.queue ?? []);
+        applyActivityState(body);
         setSuccess("Expedition started.");
       } else {
         setError(body.message ?? "Could not start expedition.");
@@ -209,7 +279,7 @@ export default function ExpeditionsPage() {
       });
       const body = await response.json();
       if (response.ok) {
-        setQueue(body.queue ?? []);
+        applyActivityState(body);
         setSuccess("A new expedition lineup has been queued.");
       } else {
         setError(body.message ?? "Could not retry expedition.");
@@ -234,8 +304,8 @@ export default function ExpeditionsPage() {
       });
       const body = await response.json();
       if (response.ok) {
-        setQueue(body.queue ?? []);
-        setSuccess("Queued expedition cancelled.");
+        applyActivityState(body);
+        setSuccess("Queued activity cancelled.");
       } else {
         setError(body.message ?? "Could not cancel activity.");
       }
@@ -246,26 +316,58 @@ export default function ExpeditionsPage() {
     }
   }
 
-  async function claimReward(activityId: string) {
+  async function reorder(entryId: string, position: number) {
     if (pendingAction) return;
-    setPendingAction(`claim:${activityId}`);
+    setPendingAction(`reorder:${entryId}`);
     setError("");
     setSuccess("");
     try {
       const response = await fetch("/api/activities", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "claim", activityId }),
+        body: JSON.stringify({ action: "reorder", entryId, position }),
       });
       const body = await response.json();
       if (response.ok) {
-        setSuccess(body.reward?.items?.length
-          ? `Moved ${body.reward.items.length} stored item(s) into your inventory.`
-          : `Claimed ${body.reward?.xp ?? 0} XP and ${body.reward?.gold ?? 0} gold.`);
-        await load();
-        router.refresh();
+        applyActivityState(body);
+        setSuccess("Scheduled queue order updated.");
       } else {
-        setError(body.message ?? "Could not claim expedition rewards.");
+        setError(body.message ?? "Could not reorder activity.");
+      }
+    } catch {
+      setError("Could not connect to the activity service.");
+    } finally {
+      setPendingAction(null);
+    }
+  }
+
+  async function saveHealingThreshold() {
+    if (pendingAction) return;
+    const thresholdPercent = healingPercent / 100;
+    if (!Number.isFinite(thresholdPercent) || thresholdPercent < 0 || thresholdPercent > 1) {
+      setError("Healing threshold must be between 0% and 100%.");
+      return;
+    }
+    setPendingAction("healing");
+    setError("");
+    setSuccess("");
+    try {
+      const response = await fetch("/api/activities", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "healing", thresholdPercent }),
+      });
+      const body = await response.json();
+      if (response.ok) {
+        const updated = typeof body.healing?.thresholdPercent === "number"
+          ? body.healing.thresholdPercent
+          : thresholdPercent;
+        setHealingThreshold(updated);
+        setHealingPercent(Math.round(updated * 100));
+        setSuccess(`Automatic healing threshold set to ${Math.round(updated * 100)}%.`);
+        await load();
+      } else {
+        setError(body.message ?? "Could not update the healing threshold.");
       }
     } catch {
       setError("Could not connect to the activity service.");
@@ -275,7 +377,6 @@ export default function ExpeditionsPage() {
   }
 
   async function viewReport(activityId: string) {
-    if (pendingAction) return;
     setPendingAction(`report:${activityId}`);
     setError("");
     try {
@@ -294,6 +395,55 @@ export default function ExpeditionsPage() {
       setPendingAction(null);
     }
   }
+
+  async function openLogEntry(entry: QueueEntry) {
+    setSelectedLogEntryId(entry.id);
+    setReport(null);
+    setError("");
+    if (entry.activityType === "EXPEDITION" && isFinished(entry) && entry.resultId) {
+      await viewReport(entry.resultId);
+    }
+  }
+
+  async function claimActivity(entry: QueueEntry) {
+    if (pendingAction) return;
+    setPendingAction(`claim:${entry.id}`);
+    setError("");
+    setSuccess("");
+    try {
+      const response = await fetch("/api/activities", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(entry.activityType === "QUEST"
+          ? { action: "claimQuest", questId: entry.activityId }
+          : { action: "claim", activityId: entry.resultId }),
+      });
+      const body = await response.json();
+      if (response.ok) {
+        // Remove the claimed entry from the log immediately without waiting for a reload.
+        setLog((current) => current.filter((candidate) => candidate.id !== entry.id));
+        setSelectedLogEntryId(null);
+        setReport(null);
+        const reward = body.reward ?? {};
+        setSuccess(hasPendingRewards(entry) || reward.items?.length
+          ? `Claimed ${reward.xp ?? 0} XP, ${reward.gold ?? 0} gold${reward.items?.length ? ` and ${reward.items.length} item(s)` : ""}.`
+          : "Result acknowledged.");
+        await load();
+        router.refresh();
+      } else {
+        setError(body.message ?? "Could not claim activity rewards.");
+      }
+    } catch {
+      setError("Could not connect to the activity service.");
+    } finally {
+      setPendingAction(null);
+    }
+  }
+
+  const selectedEntry = log.find((entry) => entry.id === selectedLogEntryId) ?? null;
+  const selectedQuest = selectedEntry?.activityType === "QUEST"
+    ? availableQuests.find((quest) => quest.id === selectedEntry.activityId) ?? null
+    : null;
 
   return (
     <>
@@ -422,83 +572,208 @@ export default function ExpeditionsPage() {
             </div>
           )}
 
-          {report && (
-            <section className="panel" style={{ marginTop: "1.25rem" }} data-testid="expedition-report">
+          {selectedEntry && (
+            <section className="panel" style={{ marginTop: "1.25rem" }} data-testid="activity-detail">
               <div className="world-heading" style={{ marginBottom: "0.5rem" }}>
                 <div>
-                  <p className="eyebrow">Expedition Report · {report.status}</p>
-                  <h2>{report.name}</h2>
+                  <p className="eyebrow">
+                    {selectedEntry.activityType === "EXPEDITION" ? "Expedition" : "Quest"} · {selectedEntry.status}
+                    {isFinished(selectedEntry) ? " · Awaiting claim" : " · Running"}
+                  </p>
+                  <h2>{selectedEntry.name}</h2>
                 </div>
                 <button
                   className="button-secondary"
                   type="button"
-                  onClick={() => setReport(null)}
+                  onClick={() => { setSelectedLogEntryId(null); setReport(null); }}
                 >
                   Close
                 </button>
               </div>
-              {report.reason && <p className="muted">{report.reason}</p>}
-              <p>
-                Earned: <strong>{report.xpEarned} XP</strong> · <strong>{report.goldEarned} gold</strong>
-              </p>
-              <p className="muted">XP and gold were credited after each encounter.</p>
-              {report.storedItemRewards.length > 0 && (
-                <p>
-                  Items:{" "}
-                  {report.storedItemRewards
-                    .map((item) => `${item.quantity}x ${item.templateId} (${item.rarity})`)
-                    .join(", ")}
-                </p>
+
+              {selectedEntry.activityType === "EXPEDITION" && (
+                <>
+                  <p className="muted">
+                    {report?.location ?? selectedEntry.locationName ?? "Unknown location"}
+                    {selectedEntry.difficulty ? ` · ${selectedEntry.difficulty.replace("_", " ")} difficulty` : ""}
+                    {selectedEntry.encounterCount !== null ? ` · ${selectedEntry.encounterCount} encounter(s)` : ""}
+                  </p>
+                  {report?.reason && <p className="muted">{report.reason}</p>}
+                  {selectedEntry.status === "ACTIVE" && (
+                    <>
+                      {selectedEntry.encounterCount !== null && (
+                        <p>
+                          Encounter {Math.min(selectedEntry.currentEncounterIndex + 1, selectedEntry.encounterCount)} / {selectedEntry.encounterCount}
+                        </p>
+                      )}
+                      {selectedEntry.nextEncounterAt && (
+                        <p className="muted">
+                          Next encounter in: {formatRemainingSeconds(selectedEntry.nextEncounterAt, nowMs)}s
+                        </p>
+                      )}
+                      <button type="button" onClick={() => void resolveDue()}>Resolve Now</button>
+                    </>
+                  )}
+                  {isFinished(selectedEntry) && (
+                    <>
+                      <p>
+                        Rewards available: <strong>{describeRewards(selectedEntry)}</strong>
+                      </p>
+                      {selectedEntry.rewardSummary && (
+                        <p className="muted">
+                          Result totals: {selectedEntry.rewardSummary.xp} XP · {selectedEntry.rewardSummary.gold} gold
+                          {selectedEntry.rewardSummary.items.length > 0
+                            ? ` · ${selectedEntry.rewardSummary.items.map((item) => `${item.quantity}x ${item.templateId} (${item.rarity})`).join(", ")}`
+                            : ""}
+                        </p>
+                      )}
+                      {pendingAction === `report:${selectedEntry.resultId}` && <p className="muted">Loading report...</p>}
+                      {report && (
+                        <ul className="activity-list" style={{ marginTop: "0.75rem" }}>
+                          {report.combatResults.map((combat, index) => {
+                            const playerStart = combat.initialCombatantSnapshots[0];
+                            const enemyStart = combat.initialCombatantSnapshots[1];
+                            const playerEnd = combat.finalCombatantStates[0];
+                            return (
+                              <li key={combat.combatId}>
+                                <strong>
+                                  Encounter {index + 1}: {playerStart?.name} vs {enemyStart?.name}
+                                </strong>
+                                <div>
+                                  Result: <strong>{combat.status}</strong> in {combat.totalTurns} turns · Remaining HP:{" "}
+                                  {playerEnd?.remainingHp ?? 0} / {playerStart?.maximumHp ?? 0}
+                                </div>
+                                <Link href={`/journal/${encodeURIComponent(combat.combatId)}`}>
+                                  Watch Encounter {index + 1} Playback
+                                </Link>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </>
+                  )}
+                  {selectedEntry.combatReportIds.map((combatId, index) => (
+                    <Link key={combatId} href={`/journal/${encodeURIComponent(combatId)}`}>
+                      View Encounter {index + 1} Report
+                    </Link>
+                  ))}
+                  {selectedEntry.healingThreshold !== null && (
+                    <p className="muted">
+                      Auto-heals at or below {Math.round(selectedEntry.healingThreshold * 100)}% HP
+                    </p>
+                  )}
+                </>
               )}
-              <ul className="activity-list" style={{ marginTop: "0.75rem" }}>
-                {report.combatResults.map((combat, index) => {
-                  const playerStart = combat.initialCombatantSnapshots[0];
-                  const enemyStart = combat.initialCombatantSnapshots[1];
-                  const playerEnd = combat.finalCombatantStates[0];
-                  return (
-                    <li key={combat.combatId}>
-                      <strong>
-                        Encounter {index + 1}: {playerStart?.name} vs {enemyStart?.name}
-                      </strong>
-                      <div>
-                        Result: <strong>{combat.status}</strong> in {combat.totalTurns} turns · Remaining HP:{" "}
-                        {playerEnd?.remainingHp ?? 0} / {playerStart?.maximumHp ?? 0}
-                      </div>
-                      <Link href={`/journal/${encodeURIComponent(combat.combatId)}`}>
-                        Watch Encounter {index + 1} Playback
-                      </Link>
-                    </li>
-                  );
-                })}
-              </ul>
+
+              {selectedEntry.activityType === "QUEST" && (
+                <>
+                  {selectedQuest && (
+                    <>
+                      <p className="muted">{selectedQuest.location.name} · {selectedQuest.description}</p>
+                      <ul className="activity-list" style={{ marginTop: "0.75rem" }}>
+                        {selectedQuest.objectives.map((objective, index) => (
+                          <li key={`${objective.type}-${index}`}>
+                            <strong>{objective.label}</strong> ({objective.progress} / {objective.targetCount})
+                          </li>
+                        ))}
+                      </ul>
+                      <p>
+                        Rewards available: <strong>{describeRewards(selectedEntry)}</strong>
+                      </p>
+                      <p className="muted">
+                        Quest rewards: {selectedQuest.rewards.xp} XP · {selectedQuest.rewards.gold} gold
+                        {selectedQuest.rewards.items.length > 0
+                          ? ` · ${selectedQuest.rewards.items.map((item) => `${item.quantity}x ${item.templateId} (${item.rarity})`).join(", ")}`
+                          : ""}
+                      </p>
+                    </>
+                  )}
+                </>
+              )}
+
+              {isFinished(selectedEntry) && !selectedEntry.rewardClaimed && (
+                <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "0.75rem" }}>
+                  <button
+                    className="button-primary"
+                    type="button"
+                    data-testid="claim-activity-reward"
+                    disabled={pendingAction !== null}
+                    onClick={() => void claimActivity(selectedEntry)}
+                  >
+                    {pendingAction === `claim:${selectedEntry.id}`
+                      ? "Processing..."
+                      : hasPendingRewards(selectedEntry) ? "Claim Reward" : "Acknowledge Result"}
+                  </button>
+                  {selectedEntry.status === "FAILED" && selectedEntry.activityType === "EXPEDITION" && (
+                    <button
+                      type="button"
+                      disabled={pendingAction !== null}
+                      onClick={() => void retryExpedition(selectedEntry.resultId!)}
+                    >
+                      {pendingAction === `retry:${selectedEntry.resultId}` ? "Queuing..." : "Retry"}
+                    </button>
+                  )}
+                </div>
+              )}
             </section>
           )}
         </section>
 
         <aside className="panel">
-          <h2>Activity Queue</h2>
-          {queue.length === 0 ? (
-            <p>No expeditions in queue.</p>
+          <section data-testid="healing-threshold-settings">
+            <h2>Auto-Healing</h2>
+            <p className="muted" data-testid="healing-threshold-value">
+              Threshold: {Math.round(healingThreshold * 100)}% HP or less
+            </p>
+            <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
+              <label htmlFor="healing-threshold-input">Heal at or below (%)</label>
+              <input
+                id="healing-threshold-input"
+                data-testid="healing-threshold-input"
+                type="number"
+                min={0}
+                max={100}
+                step={1}
+                value={healingPercent}
+                disabled={pendingAction !== null}
+                onChange={(event) => setHealingPercent(Number(event.target.value))}
+                style={{ width: "5rem" }}
+              />
+              <button
+                type="button"
+                data-testid="healing-threshold-save"
+                disabled={pendingAction !== null}
+                onClick={() => void saveHealingThreshold()}
+              >
+                {pendingAction === "healing" ? "Saving..." : "Save Threshold"}
+              </button>
+            </div>
+            <p className="muted">
+              After a victorious encounter at or below this HP percentage, healing consumables in your
+              inventory (Crimson Tonic: 25 HP) are used automatically, up to your maximum HP. If there
+              are not enough consumables, the expedition ends as FAILED while keeping the victory
+              rewards already earned. Defeats are never revived.
+            </p>
+          </section>
+
+          <h2>Activity Log</h2>
+          {log.length === 0 ? (
+            <p>No running or unclaimed activities.</p>
           ) : (
-            <ol className="queue-list" data-testid="activity-queue">
-              {queue.map((entry) => {
+            <ol className="queue-list" data-testid="activity-log">
+              {log.map((entry) => {
                 const remainingNext = formatRemainingSeconds(entry.nextEncounterAt, nowMs);
                 const remainingEnd = formatRemainingSeconds(entry.endsAt, nowMs);
-                const isClaiming = pendingAction === `claim:${entry.resultId}`;
-                const isCancelling = pendingAction === `cancel:${entry.id}`;
-                const isLoadingReport = pendingAction === `report:${entry.resultId}`;
                 const isRetrying = pendingAction === `retry:${entry.resultId}`;
-                const hasClaimableReward =
-                  (entry.status === "COMPLETED" || entry.status === "FAILED") &&
-                  entry.resultId &&
-                  !entry.rewardClaimed &&
-                  entry.pendingItemCount > 0;
-
                 return (
                   <li key={entry.id} data-testid={`queue-entry-${entry.id}`}>
                     <span>{entry.activityType}</span>
                     <strong>{entry.name}</strong>
-                    <small>Status: {entry.status}</small>
+                    <small>
+                      Status: {entry.status}
+                      {entry.status === "ACTIVE" ? " · Running" : " · Awaiting claim"}
+                    </small>
 
                     {entry.status === "ACTIVE" && (
                       <>
@@ -515,29 +790,77 @@ export default function ExpeditionsPage() {
                               : ""}
                           </small>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => void resolveDue()}
-                        >
-                          Resolve Now
-                        </button>
-                        {entry.combatReportIds.map((combatId, index) => (
-                          <Link key={combatId} href={`/journal/${encodeURIComponent(combatId)}`}>
-                            View Encounter {index + 1} Report
-                          </Link>
-                        ))}
                         {entry.rewardSummary && (
                           <small>
-                            Credited so far: {entry.rewardSummary.xp} XP · {entry.rewardSummary.gold} gold
-                            {entry.pendingItemCount > 0
-                              ? ` · ${entry.pendingItemCount} item(s) in central storage`
-                              : ""}
+                            Earned so far (claim after finish): {entry.rewardSummary.xp} XP · {entry.rewardSummary.gold} gold
                           </small>
                         )}
                       </>
                     )}
 
-                    {entry.status === "QUEUED" && (
+                    {isFinished(entry) && (
+                      <>
+                        <small>Rewards available: {describeRewards(entry)}</small>
+                        {entry.status === "FAILED" && entry.activityType === "EXPEDITION" && (
+                          <button
+                            type="button"
+                            disabled={isRetrying || pendingAction !== null}
+                            onClick={() => void retryExpedition(entry.resultId!)}
+                          >
+                            {isRetrying ? "Queuing..." : "Retry"}
+                          </button>
+                        )}
+                      </>
+                    )}
+
+                    <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "0.25rem" }}>
+                      <button
+                        type="button"
+                        data-testid={`log-open-${entry.id}`}
+                        disabled={pendingAction !== null}
+                        onClick={() => void openLogEntry(entry)}
+                      >
+                        {isFinished(entry) ? "Open Result" : "Open Activity"}
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+
+          <h2 style={{ marginTop: "1.25rem" }}>Scheduled</h2>
+          {scheduled.length === 0 ? (
+            <p>Nothing scheduled.</p>
+          ) : (
+            <ol className="queue-list" data-testid="scheduled-queue">
+              {scheduled.map((entry) => {
+                const queuedIndex = scheduled.findIndex((candidate) => candidate.id === entry.id);
+                const isCancelling = pendingAction === `cancel:${entry.id}`;
+                return (
+                  <li key={entry.id} data-testid={`scheduled-entry-${entry.id}`}>
+                    <span>{entry.activityType}</span>
+                    <strong>{entry.name}</strong>
+                    <small>Status: {entry.status}</small>
+                    <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "0.25rem" }}>
+                      <button
+                        type="button"
+                        data-testid={`queue-move-up-${entry.id}`}
+                        aria-label={`Move ${entry.name} up`}
+                        disabled={queuedIndex <= 0 || pendingAction !== null}
+                        onClick={() => void reorder(entry.id, queuedIndex - 1)}
+                      >
+                        Move Up
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`queue-move-down-${entry.id}`}
+                        aria-label={`Move ${entry.name} down`}
+                        disabled={queuedIndex >= scheduled.length - 1 || pendingAction !== null}
+                        onClick={() => void reorder(entry.id, queuedIndex + 1)}
+                      >
+                        Move Down
+                      </button>
                       <button
                         type="button"
                         disabled={isCancelling || pendingAction !== null}
@@ -545,55 +868,7 @@ export default function ExpeditionsPage() {
                       >
                         {isCancelling ? "Cancelling..." : "Cancel"}
                       </button>
-                    )}
-
-                    {(entry.status === "COMPLETED" || entry.status === "FAILED") && entry.resultId && (
-                      <>
-                        {entry.rewardSummary && (
-                          <small>
-                            Credited: {entry.rewardSummary.xp} XP · {entry.rewardSummary.gold} gold
-                            {entry.pendingItemCount > 0
-                              ? ` · ${entry.pendingItemCount} item(s) in central storage`
-                              : ""}
-                          </small>
-                        )}
-                        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "0.25rem" }}>
-                          <button
-                            type="button"
-                            disabled={isLoadingReport || pendingAction !== null}
-                            onClick={() => void viewReport(entry.resultId!)}
-                          >
-                            {isLoadingReport ? "Loading..." : "View Report"}
-                          </button>
-                          {hasClaimableReward ? (
-                            <button
-                              className="button-primary"
-                              type="button"
-                              disabled={isClaiming || pendingAction !== null}
-                              onClick={() => void claimReward(entry.resultId!)}
-                            >
-                              {isClaiming ? "Claiming..." : "Claim Reward"}
-                            </button>
-                          ) : (
-                            <small>{entry.pendingItemCount > 0 ? "Reward Claimed" : "Items delivered or none pending"}</small>
-                          )}
-                          {entry.status === "FAILED" && entry.activityType === "EXPEDITION" && (
-                            <button
-                              type="button"
-                              disabled={isRetrying || pendingAction !== null}
-                              onClick={() => void retryExpedition(entry.resultId!)}
-                            >
-                              {isRetrying ? "Queuing..." : "Retry"}
-                            </button>
-                          )}
-                        </div>
-                        {entry.combatReportIds.map((combatId, index) => (
-                          <Link key={combatId} href={`/journal/${encodeURIComponent(combatId)}`}>
-                            View Encounter {index + 1} Report
-                          </Link>
-                        ))}
-                      </>
-                    )}
+                    </div>
                   </li>
                 );
               })}

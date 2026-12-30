@@ -12,7 +12,7 @@ import { prisma } from "@/infrastructure/database/client";
 import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode";
 import { getSession } from "@/infrastructure/auth/session";
 import { AppError } from "@/shared/errors/app-error";
-import { reorderQueue, QueueLimitError, validateQueueLimit } from "../domain/queue";
+import { reorderQueue } from "../domain/queue";
 import {
   EXPEDITION_DIFFICULTY_ORDER,
   approximateRankProfile,
@@ -32,8 +32,9 @@ import type {
 } from "../domain/types";
 import {
   claimActivityRewardStorage,
-  grantActivityXpAndGold,
-  storeExpeditionItems,
+  isRetryableTransactionConflict,
+  retryTransientTransaction,
+  stagePendingActivityRewards,
 } from "./activity-rewards";
 import {
   acceptQuest,
@@ -41,7 +42,12 @@ import {
   getQuestJournal,
   hasCompletedQuest,
   recordQuestEvent,
+  syncQuestQueueEntries,
 } from "./quest-service";
+import { assertActivityQueueLimit, renumberQueuedEntries, toQueueEntry } from "./activity-queue-limits";
+import { applyAutomaticHealing } from "./activity-healing";
+import { assertLocationUnlocked, getLocationUnlockStatuses } from "@/features/world/application/location-access";
+import { calculateDerivedStats } from "@/features/characters/domain/derived-stats";
 
 const scheduleSchema = z.object({
   activityType: z.enum(["QUEST", "EXPEDITION"]),
@@ -305,12 +311,6 @@ const expeditionRunConfigurationSchema = z.object({
   completionBonus: expeditionCompletionBonusSchema,
   completionItemDrops: z.array(expeditionDropSchema),
 });
-const locationUnlockSchema = z.object({
-  all: z.array(z.discriminatedUnion("type", [
-    z.object({ type: z.literal("MIN_LEVEL"), value: z.number().int().positive() }),
-    z.object({ type: z.literal("QUEST_COMPLETED"), questId: z.string() }),
-  ])).default([]),
-});
 
 type ActivityContext = {
   character: NonNullable<Awaited<ReturnType<typeof getCharacter>>>;
@@ -474,66 +474,94 @@ async function lockCharacter(tx: Prisma.TransactionClient, characterId: string) 
   if (rows.length === 0) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
 }
 
-function isRetryableTransactionConflict(error: unknown) {
-  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
-  if (error.code === "P2034") return true;
-  if (error.code !== "P2010") return false;
-  const databaseCode = error.meta?.code;
-  return databaseCode === "40001" || databaseCode === "40P01";
+async function ensureQuestQueueEntries(characterId: string) {
+  await retryTransientTransaction(() => prisma.$transaction(async (tx) => {
+    await lockCharacter(tx, characterId);
+    await syncQuestQueueEntries(tx, characterId);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }));
 }
 
-async function retryTransientTransaction<T>(operation: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await operation();
-    } catch (error) {
-      if (!isRetryableTransactionConflict(error) || attempt >= 2) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
-    }
+type ActivityEntryScope = "all" | "log" | "scheduled";
+
+function activityWhere(characterId: string, scope: ActivityEntryScope): Prisma.ActivityQueueEntryWhereInput {
+  if (scope === "scheduled") return { characterId, status: "QUEUED" };
+  if (scope === "log") {
+    return {
+      characterId,
+      OR: [
+        { status: "ACTIVE" },
+        { status: { in: ["COMPLETED", "FAILED"] }, rewardClaimedAt: null },
+      ],
+    };
   }
+  return { characterId };
 }
 
-async function readActivityQueue(characterId: string) {
+async function readActivityEntries(characterId: string, scope: ActivityEntryScope = "all") {
+  await ensureQuestQueueEntries(characterId);
   const entries = await prisma.activityQueueEntry.findMany({
-    where: { characterId },
+    where: activityWhere(characterId, scope),
     orderBy: [{ position: "asc" }, { scheduledAt: "asc" }],
   });
   const resultIds = entries.flatMap((entry) => entry.resultId ? [entry.resultId] : []);
   const instanceIds = [...new Set(resultIds)];
+  const storageActivityIds = [
+    ...instanceIds,
+    ...entries.filter((entry) => entry.activityType === "QUEST")
+      .map((entry) => `quest:${entry.activityId}`),
+  ];
   const [instances, storages] = await Promise.all([
     instanceIds.length
       ? prisma.expeditionInstance.findMany({
           where: { id: { in: instanceIds }, characterId },
           include: {
-            template: { select: { name: true, encounterCount: true } },
+            template: { select: { name: true, encounterCount: true, location: { select: { name: true } } } },
             encounters: { select: { scheduledAt: true }, orderBy: { index: "asc" } },
           },
         })
       : Promise.resolve([]),
-    instanceIds.length
+    storageActivityIds.length
       ? prisma.activityRewardStorage.findMany({
-          where: { characterId, activityId: { in: instanceIds } },
+          where: { characterId, activityId: { in: storageActivityIds } },
           select: {
             activityId: true,
             claimed: true,
-            rewards: { where: { claimed: false, rewardType: "ITEM" }, select: { id: true } },
+            rewards: {
+              where: { claimed: false },
+              select: { rewardType: true, xp: true, gold: true },
+            },
           },
         })
       : Promise.resolve([]),
   ]);
   const byInstance = new Map(instances.map((instance) => [instance.id, instance]));
-  const storageByInstance = new Map(storages.map((storage) => [
+  const storageByActivity = new Map(storages.map((storage) => [
     storage.activityId,
-    { claimed: storage.claimed, pendingItemCount: storage.rewards.length },
+    {
+      claimed: storage.claimed,
+      pendingXp: storage.rewards.reduce((sum, reward) => sum + reward.xp, 0),
+      pendingGold: storage.rewards.reduce((sum, reward) => sum + reward.gold, 0),
+      pendingItemCount: storage.rewards.filter((reward) => reward.rewardType === "ITEM").length,
+    },
   ]));
-  const templates = await prisma.expeditionTemplate.findMany({
-    where: { id: { in: [...new Set(entries.filter((entry) => entry.activityType === "EXPEDITION").map((entry) => entry.activityId))] } },
-    select: { id: true, name: true },
-  });
+  const [templates, quests] = await Promise.all([
+    prisma.expeditionTemplate.findMany({
+      where: { id: { in: [...new Set(entries.filter((entry) => entry.activityType === "EXPEDITION").map((entry) => entry.activityId))] } },
+      select: { id: true, name: true },
+    }),
+    prisma.questTemplate.findMany({
+      where: { id: { in: [...new Set(entries.filter((entry) => entry.activityType === "QUEST").map((entry) => entry.activityId))] } },
+      select: { id: true, name: true },
+    }),
+  ]);
   const nameByTemplate = new Map(templates.map((template) => [template.id, template.name]));
+  const nameByQuest = new Map(quests.map((quest) => [quest.id, quest.name]));
 
   return entries.map((entry) => {
     const instance = entry.resultId ? byInstance.get(entry.resultId) : undefined;
+    const storageKey = entry.resultId
+      ?? (entry.activityType === "QUEST" ? `quest:${entry.activityId}` : null);
+    const storage = storageKey ? storageByActivity.get(storageKey) : undefined;
     return {
       id: entry.id,
       activityType: entry.activityType as ActivityType,
@@ -541,12 +569,16 @@ async function readActivityQueue(characterId: string) {
       difficulty: entry.difficulty && isExpeditionDifficulty(entry.difficulty)
         ? entry.difficulty
         : undefined,
-      name: nameByTemplate.get(entry.activityId) ?? instance?.template.name ?? entry.activityId,
+      name: entry.activityType === "QUEST"
+        ? nameByQuest.get(entry.activityId) ?? entry.activityId
+        : nameByTemplate.get(entry.activityId) ?? instance?.template.name ?? entry.activityId,
+      locationName: instance?.template.location.name ?? null,
       position: entry.position,
       status: entry.status,
       scheduledAt: entry.scheduledAt.toISOString(),
       startedAt: entry.startedAt?.toISOString() ?? null,
       completedAt: entry.completedAt?.toISOString() ?? instance?.completedAt?.toISOString() ?? null,
+      healingThreshold: instance?.healingThreshold ?? null,
       resultId: entry.resultId,
       nextEncounterAt: instance?.nextEncounterAt?.toISOString() ?? null,
       endsAt: instance
@@ -560,47 +592,43 @@ async function readActivityQueue(characterId: string) {
         : null,
       combatReportIds: instance ? parseCombatResults(instance.combatResults).map((result) => result.combatId) : [],
       rewardSummary: instance ? parseRewardSummary(instance.rewardSummary) : null,
-      pendingItemCount: entry.resultId ? (storageByInstance.get(entry.resultId)?.pendingItemCount ?? 0) : 0,
-      rewardClaimed: entry.resultId ? (storageByInstance.get(entry.resultId)?.claimed ?? true) : false,
-      claimedAt: instance?.claimedAt?.toISOString() ?? null,
+      pendingXp: storage?.pendingXp ?? 0,
+      pendingGold: storage?.pendingGold ?? 0,
+      pendingItemCount: storage?.pendingItemCount ?? 0,
+      rewardClaimed: entry.rewardClaimedAt !== null || (storage?.claimed ?? false),
+      claimedAt: entry.rewardClaimedAt?.toISOString() ?? instance?.claimedAt?.toISOString() ?? null,
     };
   });
 }
 
+async function readActivityQueue(characterId: string) {
+  return readActivityEntries(characterId, "all");
+}
+
+export async function getActivityState() {
+  const { character } = await requireCharacter();
+  const [log, scheduled] = await Promise.all([
+    readActivityEntries(character.id, "log"),
+    readActivityEntries(character.id, "scheduled"),
+  ]);
+  return { log, scheduled };
+}
+
 async function parseLocationAvailability(characterId: string, level: number) {
-  const locations = await prisma.location.findMany({
-    where: { isActive: true },
-    orderBy: [{ minLevel: "asc" }, { name: "asc" }],
-  });
-  return locations.map((location) => {
-    const parsed = locationUnlockSchema.safeParse(location.unlockRules);
-    if (!parsed.success) {
-      throw new AppError("Location unlock rules are invalid.", "INVALID_LOCATION_CONFIGURATION", 500);
-    }
-    return {
-      id: location.id,
-      slug: location.slug,
-      name: location.name,
-      description: location.description,
-      minLevel: location.minLevel,
-      unlocked: location.minLevel <= level && parsed.data.all.every((rule) =>
-        rule.type === "MIN_LEVEL"
-          ? level >= rule.value
-          : false,
-      ),
-      requirements: parsed.data.all,
-    };
-  }).map(async (location) => {
-    const rules = await Promise.all(location.requirements.map(async (rule) =>
-      rule.type === "QUEST_COMPLETED"
-        ? hasCompletedQuest(characterId, rule.questId)
-        : level >= rule.value,
-    ));
-    return { ...location, unlocked: location.minLevel <= level && rules.every(Boolean) };
-  }).reduce(async (previous, current) => [...await previous, await current], Promise.resolve([] as Array<{
-    id: string; slug: string; name: string; description: string; minLevel: number;
-    unlocked: boolean; requirements: Array<{ type: "MIN_LEVEL"; value: number } | { type: "QUEST_COMPLETED"; questId: string }>;
-  }>));
+  const accesses = await getLocationUnlockStatuses(characterId, level);
+  return accesses.map(({ location, unlocked, requirementStatus }) => ({
+    id: location.id,
+    slug: location.slug,
+    name: location.name,
+    description: location.description,
+    minLevel: location.recommendedMinLevel,
+    unlocked,
+    requirements: requirementStatus.map((item) =>
+      item.type === "MIN_LEVEL"
+        ? { type: "MIN_LEVEL", value: Number(item.label.replace(/\D/g, "")) }
+        : { type: "QUEST_COMPLETED", questId: item.label.replace("Complete quest ", "") },
+    ),
+  }));
 }
 
 export async function getLocations() {
@@ -994,7 +1022,7 @@ async function startNextActivity(
   now: Date,
 ) {
   const active = await tx.activityQueueEntry.findFirst({
-    where: { characterId, status: "ACTIVE" },
+    where: { characterId, status: "ACTIVE", activityType: "EXPEDITION" },
     select: { id: true },
   });
   if (active) return;
@@ -1075,7 +1103,7 @@ async function startNextActivity(
       combatResults: [],
       currentHp: playerSnapshot.maximumHp,
       rewardSummary: asJson({ xp: 0, gold: 0, items: [] }),
-      healingThreshold: 0.4,
+      healingThreshold: character.expeditionHealingThreshold,
       encounters: {
         create: enemySnapshots.map((enemySnapshot, index) => ({
           index,
@@ -1093,13 +1121,6 @@ async function startNextActivity(
   });
 }
 
-function queueLimitMessage(error: unknown): never {
-  if (error instanceof QueueLimitError) {
-    throw new AppError(error.message, "ACTIVITY_QUEUE_LIMIT", 409);
-  }
-  throw error;
-}
-
 export async function scheduleActivity(input: unknown) {
   const data = scheduleSchema.parse(input);
   const { character } = await requireCharacter();
@@ -1109,21 +1130,10 @@ export async function scheduleActivity(input: unknown) {
   }
 
   const now = new Date();
-  try {
-    await prisma.$transaction(async (tx) => {
-      await lockCharacter(tx, character.id);
-      const entries = await tx.activityQueueEntry.findMany({
-        where: { characterId: character.id, status: { in: ["QUEUED", "ACTIVE"] } },
-      });
-      validateQueueLimit(entries.map((entry) => ({
-        ...entry,
-        activityType: entry.activityType as ActivityType,
-        difficulty: entry.difficulty && isExpeditionDifficulty(entry.difficulty) ? entry.difficulty : undefined,
-        status: entry.status as "QUEUED" | "ACTIVE" | "COMPLETED" | "FAILED",
-        scheduledAt: entry.scheduledAt.toISOString(),
-        startedAt: entry.startedAt?.toISOString() ?? null,
-        completedAt: entry.completedAt?.toISOString() ?? null,
-      })), "EXPEDITION");
+  await retryTransientTransaction(() => prisma.$transaction(async (tx) => {
+    await lockCharacter(tx, character.id);
+    await syncQuestQueueEntries(tx, character.id);
+    await assertActivityQueueLimit(tx, character.id, "EXPEDITION");
       const template = await tx.expeditionTemplate.findFirst({
         where: { isActive: true, OR: [{ id: data.activityId }, { slug: data.activityId }] },
         include: { location: { select: { id: true, slug: true, isActive: true } } },
@@ -1133,6 +1143,7 @@ export async function scheduleActivity(input: unknown) {
         throw new AppError("Character level is outside this expedition's range.", "EXPEDITION_LEVEL_REQUIRED", 409);
       }
       if (!template.location.isActive) throw new AppError("Expedition location is unavailable.", "LOCATION_LOCKED", 409);
+      await assertLocationUnlocked(tx, character.id, character.level, template.location.slug);
       const currentLocation = await tx.character.findUnique({
         where: { id: character.id },
         select: { currentLocationSlug: true },
@@ -1177,10 +1188,7 @@ export async function scheduleActivity(input: unknown) {
         },
       });
       await startNextActivity(tx, character.id, now);
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-  } catch (error) {
-    queueLimitMessage(error);
-  }
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }));
   return readActivityQueue(character.id);
 }
 
@@ -1191,6 +1199,7 @@ export async function retryExpeditionActivity(input: unknown) {
   try {
     await retryTransientTransaction(() => prisma.$transaction(async (tx) => {
       await lockCharacter(tx, character.id);
+      await syncQuestQueueEntries(tx, character.id);
       const source = await tx.expeditionInstance.findFirst({
         where: { id: expeditionId, characterId: character.id, status: "FAILED" },
         include: { template: { include: { location: { select: { slug: true, isActive: true } } } } },
@@ -1206,6 +1215,7 @@ export async function retryExpeditionActivity(input: unknown) {
         || currentLocation?.currentLocationSlug !== source.template.location.slug) {
         throw new AppError("Retry this expedition from its unlocked current location.", "LOCATION_NOT_CURRENT", 409);
       }
+      await assertLocationUnlocked(tx, character.id, character.level, source.template.location.slug);
       const existingRetry = await tx.activityQueueEntry.findUnique({
         where: { retryOfExpeditionId: source.id },
         select: { id: true },
@@ -1213,18 +1223,7 @@ export async function retryExpeditionActivity(input: unknown) {
       if (existingRetry) {
         throw new AppError("This failed expedition has already been retried.", "EXPEDITION_RETRY_USED", 409);
       }
-      const entries = await tx.activityQueueEntry.findMany({
-        where: { characterId: character.id, status: { in: ["QUEUED", "ACTIVE"] } },
-      });
-      validateQueueLimit(entries.map((entry) => ({
-        ...entry,
-        activityType: entry.activityType as ActivityType,
-        difficulty: entry.difficulty && isExpeditionDifficulty(entry.difficulty) ? entry.difficulty : undefined,
-        status: entry.status as "QUEUED" | "ACTIVE" | "COMPLETED" | "FAILED",
-        scheduledAt: entry.scheduledAt.toISOString(),
-        startedAt: entry.startedAt?.toISOString() ?? null,
-        completedAt: entry.completedAt?.toISOString() ?? null,
-      })), "EXPEDITION");
+      await assertActivityQueueLimit(tx, character.id, "EXPEDITION");
 
       const oldEnemies = parseEnemySnapshots(source.enemySnapshots);
       if (oldEnemies.length === 0) {
@@ -1281,7 +1280,7 @@ export async function retryExpeditionActivity(input: unknown) {
         throw new AppError("This failed expedition has already been retried.", "EXPEDITION_RETRY_USED", 409);
       }
     }
-    queueLimitMessage(error);
+    throw error;
   }
   return readActivityQueue(character.id);
 }
@@ -1308,8 +1307,9 @@ export async function getQueue() {
 export async function cancelQueuedActivity(input: unknown) {
   const { entryId } = cancelSchema.parse(input);
   const { character } = await requireCharacter();
-  await prisma.$transaction(async (tx) => {
+  await retryTransientTransaction(() => prisma.$transaction(async (tx) => {
     await lockCharacter(tx, character.id);
+    await syncQuestQueueEntries(tx, character.id);
     const entry = await tx.activityQueueEntry.findFirst({
       where: { id: entryId, characterId: character.id },
     });
@@ -1318,56 +1318,66 @@ export async function cancelQueuedActivity(input: unknown) {
       throw new AppError("Only queued activities can be cancelled.", "ACTIVE_ACTIVITY", 409);
     }
     await tx.activityQueueEntry.delete({ where: { id: entry.id } });
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    if (entry.activityType === "QUEST") {
+      await tx.questProgress.deleteMany({
+        where: { characterId: character.id, questId: entry.activityId, status: "ACTIVE" },
+      });
+    }
+    await renumberQueuedEntries(tx, character.id);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }));
   return readActivityQueue(character.id);
 }
 
 export async function reorderActivityQueue(input: unknown) {
   const data = reorderSchema.parse(input);
   const { character } = await requireCharacter();
-  await prisma.$transaction(async (tx) => {
+  await retryTransientTransaction(() => prisma.$transaction(async (tx) => {
     await lockCharacter(tx, character.id);
-    const entries = await tx.activityQueueEntry.findMany({ where: { characterId: character.id } });
-    const queue = entries.map((entry) => ({
-      id: entry.id,
-      characterId: entry.characterId,
-      activityType: entry.activityType as ActivityType,
-      activityId: entry.activityId,
-      position: entry.position,
-      status: entry.status as "QUEUED" | "ACTIVE" | "COMPLETED" | "FAILED",
-      scheduledAt: entry.scheduledAt.toISOString(),
-      startedAt: entry.startedAt?.toISOString() ?? null,
-      completedAt: entry.completedAt?.toISOString() ?? null,
-    }));
+    await syncQuestQueueEntries(tx, character.id);
+    const entries = await tx.activityQueueEntry.findMany({
+      where: { characterId: character.id },
+      orderBy: [{ position: "asc" }, { scheduledAt: "asc" }, { id: "asc" }],
+    });
+    const queue = entries.map(toQueueEntry);
+    let orderedQueuedIds: string[];
     try {
-      reorderQueue(queue, data.entryId, data.position);
+      const reordered = reorderQueue(queue, data.entryId, data.position);
+      orderedQueuedIds = reordered
+        .filter((entry) => entry.status === "QUEUED")
+        .sort((left, right) => left.position - right.position || left.id.localeCompare(right.id))
+        .map((entry) => entry.id);
     } catch (error) {
       if (error instanceof Error) throw new AppError(error.message, "ACTIVITY_NOT_QUEUED", 409);
       throw error;
     }
-    const queued = queue.filter((entry) => entry.status === "QUEUED");
-    const maxPosition = entries.reduce((max, entry) => Math.max(max, entry.position), -1);
-    await tx.activityQueueEntry.updateMany({
-      where: { characterId: character.id, status: "QUEUED" },
-      data: { position: { increment: maxPosition + queued.length + 2 } },
-    });
-    for (let index = 0; index < queued.length; index += 1) {
-      await tx.activityQueueEntry.update({
-        where: { id: queued[index].id },
-        data: { position: maxPosition + index + 1 },
-      });
-    }
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    await renumberQueuedEntries(tx, character.id, orderedQueuedIds);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }));
   return readActivityQueue(character.id);
+}
+
+export async function getHealingThreshold() {
+  const { character } = await requireCharacter();
+  const current = await prisma.character.findUniqueOrThrow({
+    where: { id: character.id },
+    select: { expeditionHealingThreshold: true },
+  });
+  return current.expeditionHealingThreshold;
 }
 
 export async function updateHealingThreshold(input: unknown) {
   const data = healingSchema.parse(input);
   const { character } = await requireCharacter();
-  await prisma.expeditionInstance.updateMany({
-    where: { characterId: character.id, status: "ACTIVE" },
-    data: { healingThreshold: data.thresholdPercent },
-  });
+  await prisma.$transaction(async (tx) => {
+    await lockCharacter(tx, character.id);
+    await tx.character.update({
+      where: { id: character.id },
+      data: { expeditionHealingThreshold: data.thresholdPercent },
+    });
+    await tx.expeditionInstance.updateMany({
+      where: { characterId: character.id, status: "ACTIVE" },
+      data: { healingThreshold: data.thresholdPercent },
+    });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   return { thresholdPercent: data.thresholdPercent };
 }
 
@@ -1444,6 +1454,10 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
       preserveRemainingHp: true,
     });
     const victory = result.status === "VICTORY";
+    const maximumHp = playerSnapshot.maximumHp;
+    const postCombatHp = result.finalCombatantStates[0].remainingHp;
+    const nextIndex = index + 1;
+    const finished = !victory || nextIndex >= config.encounterCount;
     const completionBonus = scaledCompletionBonus(
       config.completionBonus,
       config.templateCompletionBonusMultiplier * config.profile.completionBonusMultiplier,
@@ -1452,9 +1466,6 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
     const baseEncounterGold = Math.round((enemy.goldReward ?? config.rewards.goldPerEnemy) * config.profile.rewardMultiplier);
     const encounterXp = victory ? baseEncounterXp : failedEncounterXp(baseEncounterXp);
     const encounterGold = victory ? baseEncounterGold : 0;
-    const nextIndex = index + 1;
-    const loses = !victory;
-    const finished = loses || nextIndex >= config.encounterCount;
     const eligibleDrops = victory
       ? [
           ...config.rewards.itemDrops,
@@ -1497,40 +1508,25 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
       skipDuplicates: true,
     });
     if (createdCombat.count === 0) return false;
-    await grantActivityXpAndGold(
-      tx,
-      characterId,
-      `expedition:${instance.id}:encounter:${index}`,
-      encounterXp,
-      encounterGold,
-    );
-    if (finished && victory) {
-      await grantActivityXpAndGold(
-        tx,
-        characterId,
-        `expedition:${instance.id}:completion`,
-        completionBonus.xp,
-        completionBonus.gold,
-      );
-    }
+    const healing = victory && !finished
+      ? await applyAutomaticHealing(tx, characterId, postCombatHp, maximumHp, instance.healingThreshold)
+      : { hp: postCombatHp, sufficient: true, consumedCount: 0 };
+    const healingFailed = victory && !finished && !healing.sufficient;
+    const loses = !victory || healingFailed;
+    const ended = finished || healingFailed;
     const itemRewards = [...encounterItems, ...completionItems];
-    const storedItems = await storeExpeditionItems(
+    // Stage all rewards for manual claiming; execution only persists results here.
+    await stagePendingActivityRewards(
       tx,
       characterId,
       instance.id,
-      itemRewards,
+      {
+        xp: encounterXp + (finished && victory ? completionBonus.xp : 0),
+        gold: encounterGold + (finished && victory ? completionBonus.gold : 0),
+        items: itemRewards,
+      },
       enemy.encounterLevel,
-      now,
     );
-    for (const item of storedItems.acquired) {
-      await recordQuestEvent(tx, {
-        characterId,
-        sourceKey: `expedition-item:${instance.id}:${item.rewardId}`,
-        eventType: "item.acquired",
-        targetId: item.templateId,
-        metadata: { expeditionId: instance.id },
-      });
-    }
     await tx.expeditionEncounter.update({
       where: { id: encounter.id },
       data: {
@@ -1541,7 +1537,6 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
     });
 
     const nextResults = [...oldResults, result];
-    const nextHp = result.finalCombatantStates[0].remainingHp;
     const nextStatus = loses ? "FAILED" : finished ? "COMPLETED" : "ACTIVE";
     const nextSummary = {
       xp: summary.xp + encounterXp
@@ -1573,12 +1568,12 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
       });
     }
 
-    const completedAt = finished ? now : null;
-    const nextEncounter = finished ? null : await tx.expeditionEncounter.findUnique({
+    const completedAt = ended ? now : null;
+    const nextEncounter = ended ? null : await tx.expeditionEncounter.findUnique({
       where: { expeditionId_index: { expeditionId: instance.id, index: nextIndex } },
       select: { id: true, durationSeconds: true },
     });
-    if (!finished && !nextEncounter) {
+    if (!ended && !nextEncounter) {
       throw new AppError("The next expedition encounter is missing.", "INVALID_EXPEDITION_STATE", 500);
     }
     let nextEncounterAt: Date | null = null;
@@ -1602,20 +1597,15 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
         });
       }
     }
-    const rewardStorage = await tx.activityRewardStorage.findUnique({
-      where: { characterId_activityId: { characterId, activityId: instance.id } },
-      select: { claimed: true },
-    });
-    const rewardsClaimed = !rewardStorage || rewardStorage.claimed;
     await tx.expeditionInstance.update({
       where: { id: instance.id },
       data: {
         status: nextStatus,
         currentEncounterIndex: nextIndex,
-        currentHp: finished ? playerSnapshot.maximumHp : nextHp,
+        currentHp: loses ? postCombatHp : finished ? maximumHp : healing.hp,
         nextEncounterAt,
         completedAt,
-        claimedAt: finished && rewardsClaimed ? now : null,
+        claimedAt: null,
         combatResults: asJson(nextResults),
         rewardSummary: asJson(nextSummary),
       },
@@ -1624,7 +1614,7 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
     if (finished && victory) {
       const currentCharacter = await tx.character.findUnique({
         where: { id: characterId },
-        select: { level: true },
+        select: { level: true, strength: true, agility: true, intelligence: true, endurance: true, luck: true },
       });
       if (!currentCharacter) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
       await createOrReuseExpeditionOffer(
@@ -1635,14 +1625,18 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
         now,
         true,
       );
+      await tx.character.update({
+        where: { id: characterId },
+        data: { currentHp: calculateDerivedStats(currentCharacter).maximumHp },
+      });
     }
-    if (finished) {
+    if (ended) {
       await tx.activityQueueEntry.updateMany({
         where: { characterId, resultId: instance.id, status: "ACTIVE" },
         data: {
           status: nextStatus,
           completedAt: now,
-          rewardClaimedAt: rewardsClaimed ? now : null,
+          rewardClaimedAt: null,
         },
       });
     }
@@ -1668,10 +1662,11 @@ export async function resolveDueActivities(now = new Date()) {
     }
   }
   try {
-    await prisma.$transaction(async (tx) => {
+    await retryTransientTransaction(() => prisma.$transaction(async (tx) => {
       await lockCharacter(tx, character.id);
+      await syncQuestQueueEntries(tx, character.id);
       await startNextActivity(tx, character.id, now);
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }));
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") {
       throw new AppError("Activity resolution conflicted with another request. Retry safely.", "CONFLICT", 409);
@@ -1706,6 +1701,7 @@ export async function resolveScheduledActivities(now = new Date()) {
   for (const { characterId } of queuedCharacters) {
     await retryTransientTransaction(() => prisma.$transaction(async (tx) => {
       await lockCharacter(tx, characterId);
+      await syncQuestQueueEntries(tx, characterId);
       await startNextActivity(tx, characterId, now);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
   }
@@ -1717,7 +1713,7 @@ export async function getActivityReport(activityId: string): Promise<ActivityRep
   const instance = await prisma.expeditionInstance.findFirst({
     where: { id: activityId, characterId: character.id },
     include: {
-      template: { select: { name: true } },
+      template: { select: { name: true, encounterCount: true, location: { select: { name: true } } } },
       encounters: { orderBy: { index: "asc" } },
     },
   });
@@ -1733,6 +1729,11 @@ export async function getActivityReport(activityId: string): Promise<ActivityRep
     id: instance.id,
     activityType: "EXPEDITION",
     name: instance.template.name,
+    location: instance.template.location.name,
+    difficulty: instance.difficulty,
+    encounterCount: instance.configurationSnapshot === null
+      ? instance.template.encounterCount
+      : parseExpeditionRunConfiguration(instance.configurationSnapshot).encounterCount,
     status: instance.status === "COMPLETED" ? "COMPLETED" : "FAILED",
     startedAt: instance.startedAt.toISOString(),
     completedAt: instance.completedAt?.toISOString() ?? new Date().toISOString(),
@@ -1740,7 +1741,11 @@ export async function getActivityReport(activityId: string): Promise<ActivityRep
     goldEarned: summary.gold,
     combatResults: results,
     storedItemRewards: summary.items,
-    reason: instance.status === "FAILED" ? "An expedition encounter was lost." : null,
+    reason: instance.status === "FAILED"
+      ? instance.encounters.filter((encounter) => encounter.status !== "PENDING").at(-1)?.status === "VICTORY"
+        ? "The expedition ended because healing consumables were insufficient."
+        : "An expedition encounter was lost."
+      : null,
   };
 }
 
@@ -1749,49 +1754,58 @@ export async function claimStoredActivityRewards(activityId: string) {
     throw new AppError("Activity id is invalid.", "INVALID_ACTIVITY_ID", 400);
   }
   const { character } = await requireCharacter();
-  return prisma.$transaction(async (tx) => {
-    const bossReport = await tx.combatRecord.findFirst({
-      where: { id: activityId, characterId: character.id, encounterType: "BOSS", status: "VICTORY" },
-      select: { id: true },
-    });
-    if (bossReport) {
-      const result = await claimActivityRewardStorage(tx, character.id, `boss:${bossReport.id}`);
+  try {
+    return await retryTransientTransaction(() => prisma.$transaction(async (tx) => {
+      const bossReport = await tx.combatRecord.findFirst({
+        where: { id: activityId, characterId: character.id, encounterType: "BOSS", status: "VICTORY" },
+        select: { id: true },
+      });
+      if (bossReport) {
+        const result = await claimActivityRewardStorage(tx, character.id, `boss:${bossReport.id}`);
+        for (const item of result.items) {
+          await recordQuestEvent(tx, {
+            characterId: character.id,
+            sourceKey: `activity-reward:${result.storageId}:${item.rewardId}`,
+            eventType: "item.acquired",
+            targetId: item.templateId,
+          });
+        }
+        return result;
+      }
+
+      const instance = await tx.expeditionInstance.findFirst({
+        where: { id: activityId, characterId: character.id },
+        select: { id: true, status: true },
+      });
+      if (!instance) throw new AppError("Reward storage not found.", "REWARD_NOT_FOUND", 404);
+      if (instance.status === "ACTIVE") throw new AppError("Expedition rewards are not ready.", "REWARD_NOT_READY", 409);
+      const result = await claimActivityRewardStorage(tx, character.id, instance.id);
       for (const item of result.items) {
         await recordQuestEvent(tx, {
           characterId: character.id,
           sourceKey: `activity-reward:${result.storageId}:${item.rewardId}`,
           eventType: "item.acquired",
           targetId: item.templateId,
+          metadata: { expeditionId: instance.id },
         });
       }
-      return result;
-    }
-
-    const instance = await tx.expeditionInstance.findFirst({
-      where: { id: activityId, characterId: character.id },
-      select: { id: true, status: true },
-    });
-    if (!instance) throw new AppError("Reward storage not found.", "REWARD_NOT_FOUND", 404);
-    if (instance.status === "ACTIVE") throw new AppError("Expedition rewards are not ready.", "REWARD_NOT_READY", 409);
-    const result = await claimActivityRewardStorage(tx, character.id, instance.id);
-    for (const item of result.items) {
-      await recordQuestEvent(tx, {
-        characterId: character.id,
-        sourceKey: `activity-reward:${result.storageId}:${item.rewardId}`,
-        eventType: "item.acquired",
-        targetId: item.templateId,
+      const now = new Date();
+      await tx.expeditionInstance.update({
+        where: { id: instance.id },
+        data: { claimedAt: now },
       });
+      await tx.activityQueueEntry.updateMany({
+        where: { characterId: character.id, resultId: instance.id },
+        data: { rewardClaimedAt: now },
+      });
+      return result;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+  } catch (error) {
+    if (isRetryableTransactionConflict(error)) {
+      throw new AppError("Reward claim conflicted with another request. Retry safely.", "CONFLICT", 409);
     }
-    await tx.expeditionInstance.update({
-      where: { id: instance.id },
-      data: { claimedAt: new Date() },
-    });
-    await tx.activityQueueEntry.updateMany({
-      where: { characterId: character.id, resultId: instance.id },
-      data: { rewardClaimedAt: new Date() },
-    });
-    return result;
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    throw error;
+  }
 }
 
 export async function claimQuestRewardForCurrentCharacter(input: unknown) {

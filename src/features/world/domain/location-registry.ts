@@ -6,6 +6,8 @@ export type LocationRequirement =
   | { type: "MIN_LEVEL"; value: number }
   | { type: "QUEST_COMPLETED"; questId: string; label: string };
 
+export type LocationType = "CITY" | "OUTPOST" | "WILDERNESS" | "HOSTILE_ZONE";
+
 export type LocationPoint = {
   id: string;
   name: string;
@@ -21,11 +23,16 @@ export type WorldLocation = {
   name: string;
   description: string;
   lore: string;
+  locationType: LocationType;
   navigationType: LocationNavigationType;
   featureDestination?: string;
   x: number;
   y: number;
   artwork: string | null;
+  recommendedMinLevel: number;
+  recommendedMaxLevel: number | null;
+  initiallyUnlocked: boolean;
+  displayOrder: number;
   requirements: LocationRequirement[];
   points: LocationPoint[];
 };
@@ -36,10 +43,15 @@ export const WORLD_LOCATIONS: WorldLocation[] = [
     name: "Vesperfall",
     description: "The last functioning civilized settlement in this part of Othmar.",
     lore: "Its harbor, old walls and workshops shelter people facing the growing threat of the Haze. Valkor, Morvath and neutral inhabitants coexist under a council, though distrust and sabotage have begun to strain the peace.",
+    locationType: "CITY",
     navigationType: "scene",
     x: 31,
     y: 62,
     artwork: "/assets/world/vesperfall.jpg",
+    recommendedMinLevel: 1,
+    recommendedMaxLevel: null,
+    initiallyUnlocked: true,
+    displayOrder: 0,
     requirements: [{ type: "MIN_LEVEL", value: 1 }],
     points: [
       { id: "quest-board", name: "Quest Board", description: "Accept available quests.", type: "quest_board", x: 31, y: 58, destination: "/quests" },
@@ -53,10 +65,15 @@ export const WORLD_LOCATIONS: WorldLocation[] = [
     name: "Mirewatch",
     description: "A dangerous borderland of marsh, forest and mountain.",
     lore: "Beyond Vesperfall, Mirewatch watches the roads that no longer feel safe.",
+    locationType: "OUTPOST",
     navigationType: "scene",
     x: 45,
     y: 32,
     artwork: "/assets/world/mirewatch.jpg",
+    recommendedMinLevel: 8,
+    recommendedMaxLevel: null,
+    initiallyUnlocked: false,
+    displayOrder: 1,
     requirements: [
       { type: "MIN_LEVEL", value: 8 },
       { type: "QUEST_COMPLETED", questId: "travel-mirewatch", label: "Complete the road to Mirewatch" },
@@ -71,11 +88,19 @@ export const WORLD_LOCATIONS: WorldLocation[] = [
     name: "Nullgard",
     description: "A central fortress standing against the Haze.",
     lore: "Nullgard is a fortress of long memory, where the old roads converge.",
+    locationType: "CITY",
     navigationType: "scene",
     x: 61,
     y: 73,
     artwork: "/assets/world/nullgard.jpg",
-    requirements: [{ type: "MIN_LEVEL", value: 12 }],
+    recommendedMinLevel: 12,
+    recommendedMaxLevel: null,
+    initiallyUnlocked: false,
+    displayOrder: 2,
+    requirements: [
+      { type: "MIN_LEVEL", value: 12 },
+      { type: "QUEST_COMPLETED", questId: "mirewatch-q6", label: "Complete The Growing Haze" },
+    ],
     points: [
       { id: "quest-npc", name: "Fortress Envoy", description: "Speak to the fortress envoy.", type: "npc", x: 50, y: 52, destination: "/quests" },
       { id: "expedition", name: "Outer Ramparts", description: "Choose a fortress expedition.", type: "expedition", x: 72, y: 67, destination: "/expeditions" },
@@ -86,12 +111,20 @@ export const WORLD_LOCATIONS: WorldLocation[] = [
     name: "Pit of Oaths",
     description: "The arena where rival oaths are tested.",
     lore: "The Pit has witnessed generations of champions, but the arena has not yet opened through this interface.",
+    locationType: "HOSTILE_ZONE",
     navigationType: "feature",
     featureDestination: "/arena",
     x: 56,
     y: 39,
     artwork: "/assets/world/pit_of_oaths.jpg",
-    requirements: [{ type: "MIN_LEVEL", value: 5 }],
+    recommendedMinLevel: 5,
+    recommendedMaxLevel: null,
+    initiallyUnlocked: false,
+    displayOrder: 3,
+    requirements: [
+      { type: "MIN_LEVEL", value: 10 },
+      { type: "QUEST_COMPLETED", questId: "p1", label: "Complete Prísaha bez kráľa" },
+    ],
     points: [],
   },
   {
@@ -99,10 +132,15 @@ export const WORLD_LOCATIONS: WorldLocation[] = [
     name: "Duskrend",
     description: "A remote eastern watchtower on hostile ground.",
     lore: "Its signal fires mark the edge of settled Othmar.",
+    locationType: "OUTPOST",
     navigationType: "scene",
     x: 92,
     y: 46,
     artwork: null,
+    recommendedMinLevel: 14,
+    recommendedMaxLevel: null,
+    initiallyUnlocked: false,
+    displayOrder: 4,
     requirements: [{ type: "MIN_LEVEL", value: 14 }],
     points: [
       { id: "watch", name: "High Watch", description: "Review Duskrend assignments.", type: "special", x: 50, y: 46, destination: "/quests" },
@@ -114,10 +152,15 @@ export const WORLD_LOCATIONS: WorldLocation[] = [
     name: "Cinderwall",
     description: "Mountain ruins and passages scarred by ancient fire.",
     lore: "Cinderwall stands above the northern roads, abandoned and still dangerous.",
+    locationType: "HOSTILE_ZONE",
     navigationType: "scene",
     x: 25,
     y: 16,
     artwork: "/assets/world/cinderwall.jpg",
+    recommendedMinLevel: 10,
+    recommendedMaxLevel: null,
+    initiallyUnlocked: false,
+    displayOrder: 5,
     requirements: [{ type: "MIN_LEVEL", value: 10 }],
     points: [
       { id: "ruins", name: "Cinder Ruins", description: "Explore an expedition through the ruins.", type: "dungeon", x: 43, y: 59, destination: "/expeditions" },
@@ -129,10 +172,15 @@ export const WORLD_LOCATIONS: WorldLocation[] = [
     name: "Sunken Vaults",
     description: "Ancient underground structures beneath submerged ruins.",
     lore: "Old vault doors remain below the flooded stone, though their purpose is not widely known.",
+    locationType: "WILDERNESS",
     navigationType: "scene",
     x: 80,
     y: 34,
     artwork: "/assets/world/sunken_vaults.jpg",
+    recommendedMinLevel: 16,
+    recommendedMaxLevel: null,
+    initiallyUnlocked: false,
+    displayOrder: 6,
     requirements: [{ type: "MIN_LEVEL", value: 16 }],
     points: [
       { id: "vault", name: "Flooded Vault", description: "Enter an available dungeon activity.", type: "dungeon", x: 48, y: 58, destination: "/expeditions" },
@@ -144,10 +192,15 @@ export const WORLD_LOCATIONS: WorldLocation[] = [
     name: "Othmar's Spire",
     description: "The summit where the first major saga reaches its climax.",
     lore: "The path to the Spire is reserved for those who have carried Othmar's story to its decisive turning point.",
+    locationType: "HOSTILE_ZONE",
     navigationType: "scene",
     x: 72,
     y: 23,
     artwork: null,
+    recommendedMinLevel: 20,
+    recommendedMaxLevel: null,
+    initiallyUnlocked: false,
+    displayOrder: 7,
     requirements: [
       { type: "MIN_LEVEL", value: 20 },
       { type: "QUEST_COMPLETED", questId: "main-saga-finale", label: "Complete the first major saga finale" },
@@ -161,10 +214,15 @@ export const WORLD_LOCATIONS: WorldLocation[] = [
     name: "Voidreach",
     description: "A disturbed region beyond the known borders.",
     lore: "The edge of Othmar is marked by a wound that was never meant to open.",
+    locationType: "WILDERNESS",
     navigationType: "scene",
     x: 22,
     y: 31,
     artwork: null,
+    recommendedMinLevel: 20,
+    recommendedMaxLevel: null,
+    initiallyUnlocked: false,
+    displayOrder: 8,
     requirements: [
       { type: "MIN_LEVEL", value: 20 },
       { type: "QUEST_COMPLETED", questId: "main-saga-finale", label: "Complete Othmar's Spire storyline" },

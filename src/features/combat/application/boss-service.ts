@@ -12,7 +12,7 @@ import { getSession } from "@/infrastructure/auth/session";
 import { prisma } from "@/infrastructure/database/client";
 import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode";
 import { AppError } from "@/shared/errors/app-error";
-import { WORLD_LOCATIONS } from "@/features/world/domain/location-registry";
+import { getLocationAccess } from "@/features/world/application/location-access";
 import { buildCombatSnapshot, toEnemyCombatSnapshot } from "./combat-snapshot";
 import { runCombat } from "../domain/engine";
 
@@ -35,39 +35,6 @@ async function requirePersistentCharacter() {
   return character;
 }
 
-async function questIsComplete(
-  database: Prisma.TransactionClient | typeof prisma,
-  characterId: string,
-  questId: string,
-) {
-  return (await database.questProgress.findFirst({
-    where: {
-      characterId,
-      status: { in: ["COMPLETED", "CLAIMED"] },
-      quest: { OR: [{ id: questId }, { slug: questId }] },
-    },
-    select: { id: true },
-  })) !== null;
-}
-
-async function locationIsUnlocked(
-  database: Prisma.TransactionClient | typeof prisma,
-  characterId: string,
-  level: number,
-  locationSlug: string,
-) {
-  const location = WORLD_LOCATIONS.find((candidate) => candidate.id === locationSlug);
-  if (!location) {
-    throw new AppError("Boss location configuration is invalid.", "INVALID_BOSS_CONFIGURATION", 500);
-  }
-  for (const requirement of location.requirements) {
-    if (requirement.type === "MIN_LEVEL" && level < requirement.value) return false;
-    if (requirement.type === "QUEST_COMPLETED"
-      && !(await questIsComplete(database, characterId, requirement.questId))) return false;
-  }
-  return true;
-}
-
 function bossLockReason(template: EnemyTemplate, state: BossState | null, now: Date) {
   if (state?.defeatedAt && template.isStoryBoss) return "This story boss has already been defeated.";
   if (state?.cooldownUntil && state.cooldownUntil > now) return "This boss is recovering from a recent encounter.";
@@ -85,8 +52,21 @@ async function availability(
   if (!lockedReason && (character.level < template.minLevel || character.level > template.maxLevel)) {
     lockedReason = `Requires character level ${template.minLevel}–${template.maxLevel}.`;
   }
-  if (!lockedReason && (!template.locationSlug
-    || !(await locationIsUnlocked(database, character.id, character.level, template.locationSlug)))) {
+  if (!lockedReason && template.storyQuestSlug) {
+    const storyQuest = await database.questProgress.findFirst({
+      where: {
+        characterId: character.id,
+        status: { in: ["ACTIVE", "COMPLETED", "CLAIMED"] },
+        quest: { slug: template.storyQuestSlug },
+      },
+      select: { id: true },
+    });
+    if (!storyQuest) lockedReason = "The story quest for this boss is not active.";
+  }
+  const locationAccess = template.locationSlug
+    ? await getLocationAccess(database, character.id, character.level, template.locationSlug)
+    : null;
+  if (!lockedReason && (!locationAccess || !locationAccess.unlocked)) {
     lockedReason = "The required location or story progression is locked.";
   }
   return {
@@ -95,9 +75,7 @@ async function availability(
     name: template.name,
     description: template.description,
     locationSlug: template.locationSlug,
-    locationName: template.locationSlug
-      ? WORLD_LOCATIONS.find((location) => location.id === template.locationSlug)?.name ?? template.locationSlug
-      : null,
+    locationName: locationAccess?.location.name ?? null,
     minLevel: template.minLevel,
     maxLevel: template.maxLevel,
     isStoryBoss: template.isStoryBoss,

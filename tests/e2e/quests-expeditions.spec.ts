@@ -135,13 +135,14 @@ test.describe.serial("Quest and Expedition E2E cycle", () => {
     await expect(page).toHaveURL(/\/login/);
   });
 
-  test("completes full Quest -> Expedition -> Combat -> Reward -> Quest progress flow on desktop and mobile", async ({ page }) => {
+  test("completes full Quest -> Expedition -> Combat -> Claim -> Quest progress flow on desktop and mobile", async ({ page }) => {
     const pageErrors: string[] = [];
     const failedApiResponses: string[] = [];
 
     page.on("pageerror", (error) => {
       pageErrors.push(error.message);
     });
+
     page.on("response", (response) => {
       if (response.url().includes("/api/") && response.status() >= 400) {
         failedApiResponses.push(`${response.status()} ${response.url()}`);
@@ -214,67 +215,100 @@ test.describe.serial("Quest and Expedition E2E cycle", () => {
     expect(await page.locator('[data-testid^="expedition-card-"] h3').allTextContents()).toEqual(offeredExpeditions);
     await shortRouteCard.getByRole("button", { name: "Start Expedition" }).click();
 
-    const queue = page.getByTestId("activity-queue");
-    await expect(queue).toContainText("Vesperfall Road");
-    await expect(queue).toContainText("Status: ACTIVE");
+    // Active quests appear in the Activity Log and never in Scheduled.
+    const log = page.getByTestId("activity-log");
+    const scheduled = page.getByTestId("scheduled-queue");
+    await expect(log.locator("li")).toHaveCount(2);
+    await expect(log).toContainText("Vesperfall Road");
+    await expect(log).toContainText("First Foray");
+    await expect(log).toContainText("Status: ACTIVE");
+    await expect(scheduled).toHaveCount(0);
     await expect(page.getByTestId("expedition-timer")).toBeVisible();
 
     // 4. Refresh page and verify active expedition persists
     await page.reload();
-    await expect(page.getByTestId("activity-queue")).toContainText("Vesperfall Road");
+    await expect(page.getByTestId("activity-log")).toContainText("Vesperfall Road");
+    await expect(page.getByTestId("activity-log")).toContainText("First Foray");
+    await expect(page.getByTestId("scheduled-queue")).toHaveCount(0);
 
-    // Move the isolated test DB timestamp forward; production timers remain unchanged.
     // 5. Resolve three overdue encounters using server timestamps; production timers remain unchanged.
     for (let index = 0; index < 3; index += 1) {
       await makeActiveEncounterDue();
       await page.reload();
       if (index < 2) {
-        await expect(page.getByTestId("activity-queue")).toContainText(`Encounter: ${index + 2} / 3`, {
+        await expect(page.getByTestId("activity-log")).toContainText(`Encounter: ${index + 2} / 3`, {
           timeout: 15_000,
         });
       } else {
-        await expect(page.getByTestId("activity-queue")).toContainText("Status: COMPLETED", {
+        await expect(page.getByTestId("activity-log")).toContainText("Status: COMPLETED", {
           timeout: 15_000,
         });
       }
     }
 
+    // Finished unclaimed expedition and quest are both in the log; QUEUED entries are gone.
+    await expect(page.getByTestId("activity-log").locator("li")).toHaveCount(2);
+    await expect(page.getByTestId("scheduled-queue")).toHaveCount(0);
+    const expeditionEntry = page.getByTestId("activity-log").locator("li").filter({ hasText: "Vesperfall Road" });
+    await expect(expeditionEntry).toContainText("Status: COMPLETED");
+    await expect(expeditionEntry).toContainText("Rewards available:");
+    const questEntry = page.getByTestId("activity-log").locator("li").filter({ hasText: "First Foray" });
+    await expect(questEntry).toContainText("Status: COMPLETED");
+
     // 6. Every offline-resolved encounter keeps a separate, ordered combat report.
-    const encounterReportLinks = page.getByRole("link", { name: /View Encounter \d+ Report/ });
+    await expeditionEntry.getByRole("button", { name: "Open Result" }).click();
+    const detail = page.getByTestId("activity-detail");
+    await expect(detail).toContainText("Vesperfall Road");
+    const encounterReportLinks = detail.getByRole("link", { name: /View Encounter \d+ Report/ });
     await expect(encounterReportLinks).toHaveCount(3);
     for (let index = 0; index < 3; index += 1) {
       await encounterReportLinks.nth(index).click();
       await expect(page).toHaveURL(/\/journal\/[^/]+$/);
       await page.getByRole("button", { name: "Skip to final result" }).click();
       await expect(page.getByTestId("combat-report-detail")).toContainText("Result: VICTORY");
-      if (index < 2) await page.goto("/expeditions");
+      if (index < 2) {
+        await page.goto("/expeditions");
+        await page.getByTestId("activity-log").locator("li")
+          .filter({ hasText: "Vesperfall Road" }).getByRole("button", { name: "Open Result" }).click();
+      }
     }
     await page.goto("/expeditions");
 
-    // 7. View the expedition summary report
-    await page.getByTestId("activity-queue").getByRole("button", { name: "View Report" }).click();
-    const report = page.getByTestId("expedition-report");
-    await expect(report).toBeVisible();
-    await expect(report).toContainText("VICTORY");
-    const playbackLinks = report.getByRole("link", { name: /Watch Encounter \d+ Playback/ });
+    // 7. Open the finished expedition result, verify persisted playback and staged rewards before claiming.
+    await page.getByTestId("activity-log").locator("li")
+      .filter({ hasText: "Vesperfall Road" }).getByRole("button", { name: "Open Result" }).click();
+    const resultDetail = page.getByTestId("activity-detail");
+    await expect(resultDetail).toBeVisible();
+    await expect(resultDetail).toContainText("VICTORY");
+    const playbackLinks = resultDetail.getByRole("link", { name: /Watch Encounter \d+ Playback/ });
     await expect(playbackLinks).toHaveCount(3);
-    const reportText = await report.innerText();
-    const earnedRewards = reportText.match(/Earned:\s*(\d+) XP\s*·\s*(\d+) gold/);
+    const detailText = await resultDetail.innerText();
+    const earnedRewards = detailText.match(/Rewards available:\s*(\d+) XP\s*·\s*(\d+) gold/);
     expect(earnedRewards).not.toBeNull();
     const expeditionXp = Number(earnedRewards![1]);
     const expeditionGold = Number(earnedRewards![2]);
-    expect(expeditionXp).toBeGreaterThan(0);
-    expect(expeditionGold).toBeGreaterThan(0);
+    expect(expeditionXp).toBe(85);
+    expect(expeditionGold).toBe(36);
+    // Rewards remain staged until the player claims them.
+    expect(await readCharacterTotals()).toEqual(startingTotals);
+    await page.reload();
+    await expect(page.getByTestId("activity-log")).toContainText("Status: COMPLETED");
+    expect(await readCharacterTotals()).toEqual(startingTotals);
+
+    // Claiming the expedition removes only that log entry, credits pending rewards and delivers items.
+    await page.getByTestId("activity-log").locator("li")
+      .filter({ hasText: "Vesperfall Road" }).getByRole("button", { name: "Open Result" }).click();
+    await page.getByTestId("claim-activity-reward").click();
+    await expect(page.getByTestId("activity-log").locator("li")).toHaveCount(1);
+    await expect(page.getByTestId("activity-log")).toContainText("First Foray");
+    await expect(page.getByTestId("activity-log")).not.toContainText("Vesperfall Road");
     const totalsAfterExpedition = await readCharacterTotals();
     expect(totalsAfterExpedition.totalXp - startingTotals.totalXp).toBe(expeditionXp);
     expect(totalsAfterExpedition.goldMinor - startingTotals.goldMinor).toBe(expeditionGold);
     await page.reload();
-    await expect(page.getByTestId("activity-queue")).toContainText("Status: COMPLETED");
+    await expect(page.getByTestId("activity-log").locator("li")).toHaveCount(1);
+    await expect(page.getByTestId("activity-log")).toContainText("First Foray");
     expect(await readCharacterTotals()).toEqual(totalsAfterExpedition);
-
-    // XP and gold are credited per encounter; an available item is delivered immediately.
-    await expect(page.getByTestId("activity-queue")).toContainText("Items delivered or none pending");
-    await expect(page.getByTestId("activity-queue").getByRole("button", { name: "Claim Reward" })).toHaveCount(0);
 
     // 8. Return to Quests page, verify objective updated, and claim Quest reward
     await page.goto("/quests");
@@ -292,6 +326,9 @@ test.describe.serial("Quest and Expedition E2E cycle", () => {
 
     await page.reload();
     expect(await readCharacterTotals()).toEqual(totalsAfterQuest);
+    await page.goto("/expeditions");
+    await expect(page.getByTestId("activity-log")).toHaveCount(0);
+    await expect(page.getByText("No running or unclaimed activities.")).toBeVisible();
 
     // 10. Verify items in Inventory
     await page.goto("/inventory");
@@ -316,5 +353,259 @@ test.describe.serial("Quest and Expedition E2E cycle", () => {
 
     expect(pageErrors).toEqual([]);
     expect(failedApiResponses).toEqual([]);
+  });
+
+  test("travels to unlocked locations, rejects locked locations and returns to previously unlocked locations", async ({ page }) => {
+    test.setTimeout(120_000);
+    await page.goto("/login");
+    await page.getByLabel(/email/i).fill(testEmail);
+    await page.getByLabel(/password/i).fill(testPassword);
+    await page.getByRole("button", { name: /sign in/i }).click();
+    await expect(page).not.toHaveURL(/\/login/);
+
+    const dbUrl = loadLocalDbUrl();
+    const prisma = new PrismaClient({ datasources: { db: { url: dbUrl } } });
+    try {
+      const character = await prisma.character.findUniqueOrThrow({ where: { name: testHeroName } });
+      const travelQuest = await prisma.questTemplate.findUniqueOrThrow({ where: { slug: "travel-mirewatch" } });
+      await prisma.character.update({ where: { id: character.id }, data: { level: 12 } });
+      await prisma.questProgress.upsert({
+        where: { characterId_questId: { characterId: character.id, questId: travelQuest.id } },
+        update: { status: "COMPLETED", completedAt: new Date() },
+        create: {
+          characterId: character.id,
+          questId: travelQuest.id,
+          status: "COMPLETED",
+          progress: { "0": 1 },
+          completedAt: new Date(),
+        },
+      });
+    } finally {
+      await prisma.$disconnect();
+    }
+
+    await page.goto("/world");
+    await expect(page.locator("button.world-location")).toHaveCount(9);
+    await page.getByRole("button", { name: "Othmar's Spire, locked" }).click();
+    await expect(page.getByRole("button", { name: "Location Locked" })).toBeVisible();
+    const lockedResponse = await page.request.post("/api/world/locations/othmars-spire/enter", {
+      timeout: 15_000,
+    });
+    expect(lockedResponse.status()).toBe(403);
+    await page.getByRole("button", { name: "Close location preview" }).click();
+
+    await page.getByRole("button", { name: "Mirewatch, unlocked" }).click();
+    await page.getByRole("button", { name: "Enter Location" }).click();
+    await expect(page).toHaveURL(/\/world\/mirewatch/);
+    await page.goto("/world");
+    await page.getByRole("button", { name: "Vesperfall, unlocked" }).click();
+    await page.getByRole("button", { name: "Enter Location" }).click();
+    await expect(page).toHaveURL(/\/world\/vesperfall/);
+    await page.goto("/arena");
+    await expect(page.getByRole("heading", { name: "Arena Locked" })).toBeVisible();
+    await page.goto("/world");
+    await page.getByRole("button", { name: "Mirewatch, unlocked" }).click();
+    await page.getByRole("button", { name: "Enter Location" }).click();
+    await expect(page).toHaveURL(/\/world\/mirewatch/);
+    const p1DbUrl = loadLocalDbUrl();
+    const p1Prisma = new PrismaClient({ datasources: { db: { url: p1DbUrl } } });
+    let p1CharacterId = "";
+    try {
+      const character = await p1Prisma.character.findUniqueOrThrow({ where: { name: testHeroName } });
+      p1CharacterId = character.id;
+      const q6 = await p1Prisma.questTemplate.findUniqueOrThrow({ where: { slug: "mirewatch-q6" } });
+      await p1Prisma.character.update({ where: { id: character.id }, data: { level: 12 } });
+      await p1Prisma.questProgress.upsert({
+        where: { characterId_questId: { characterId: character.id, questId: q6.id } },
+        update: { status: "COMPLETED", completedAt: new Date() },
+        create: {
+          characterId: character.id,
+          questId: q6.id,
+          status: "COMPLETED",
+          progress: { "0": 1 },
+          completedAt: new Date(),
+        },
+      });
+    } finally {
+      await p1Prisma.$disconnect();
+    }
+    await page.goto("/quests");
+    const p1Card = page.getByTestId("quest-card-p1");
+    await expect(p1Card).toBeVisible();
+    await expect(p1Card).toContainText("Available");
+    await p1Card.getByRole("button", { name: "Accept Quest" }).click();
+    await expect(p1Card.getByRole("button", { name: "In Progress" })).toBeVisible();
+    const p1CompletionPrisma = new PrismaClient({ datasources: { db: { url: p1DbUrl } } });
+    try {
+      const p1Quest = await p1CompletionPrisma.questTemplate.findUniqueOrThrow({ where: { slug: "p1" } });
+      await p1CompletionPrisma.questProgress.upsert({
+        where: { characterId_questId: { characterId: p1CharacterId, questId: p1Quest.id } },
+        update: { status: "COMPLETED", completedAt: new Date() },
+        create: {
+          characterId: p1CharacterId,
+          questId: p1Quest.id,
+          status: "COMPLETED",
+          progress: { "0": 1 },
+          completedAt: new Date(),
+        },
+      });
+      const pit = await p1CompletionPrisma.location.findUniqueOrThrow({ where: { slug: "pit-of-oaths" } });
+      await p1CompletionPrisma.characterLocationUnlock.upsert({
+        where: { characterId_locationId: { characterId: p1CharacterId, locationId: pit.id } },
+        create: { characterId: p1CharacterId, locationId: pit.id },
+        update: {},
+      });
+    } finally {
+      await p1CompletionPrisma.$disconnect();
+    }
+    await page.goto("/arena");
+    await expect(page.getByRole("heading", { name: "Arena" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "PvP opponent selection is not implemented yet" })).toBeVisible();
+    const worldApi = await page.request.get("/api/world/locations");
+    expect(worldApi.status()).toBe(200);
+    const worldBody = await worldApi.json();
+    expect(worldBody.locations.find((location: { id: string }) => location.id === "mirewatch")).toMatchObject({
+      unlocked: true,
+    });
+    const restoreDbUrl = loadLocalDbUrl();
+    const restorePrisma = new PrismaClient({ datasources: { db: { url: restoreDbUrl } } });
+    try {
+      const character = await restorePrisma.character.findUniqueOrThrow({ where: { name: testHeroName } });
+      await restorePrisma.character.update({
+        where: { id: character.id },
+        data: { level: 1, currentLocationSlug: "vesperfall" },
+      });
+      await restorePrisma.questProgress.deleteMany({
+        where: {
+          characterId: character.id,
+          quest: { slug: "travel-mirewatch" },
+          status: "COMPLETED",
+        },
+      });
+      await restorePrisma.questProgress.deleteMany({
+        where: {
+          characterId: character.id,
+          quest: { slug: "mirewatch-q6" },
+        },
+      });
+      await restorePrisma.questProgress.deleteMany({
+        where: {
+          characterId: character.id,
+          quest: { slug: "p1" },
+        },
+      });
+    } finally {
+      await restorePrisma.$disconnect();
+    }
+  });
+
+  test("persists the healing threshold, reorders and cancels queued entries, and blocks active changes", async ({ page }) => {
+    await page.goto("/login");
+    await page.getByLabel(/email/i).fill(testEmail);
+    await page.getByLabel(/password/i).fill(testPassword);
+    await page.getByRole("button", { name: /sign in/i }).click();
+    await expect(page).not.toHaveURL(/\/login/);
+
+    await page.goto("/expeditions");
+    await expect(page.getByTestId("expedition-card-short-route")).toBeVisible();
+    await expect(page.getByTestId("healing-threshold-value")).toContainText("40% HP or less");
+    await page.getByTestId("healing-threshold-input").fill("60");
+    await page.getByTestId("healing-threshold-save").click();
+    await expect(page.getByTestId("healing-threshold-value")).toContainText("60% HP or less");
+    await page.reload();
+    await expect(page.getByTestId("healing-threshold-value")).toContainText("60% HP or less");
+    const thresholdResponse = await page.request.get("/api/activities");
+    expect(thresholdResponse.status()).toBe(200);
+    expect(await thresholdResponse.json()).toMatchObject({ healingThreshold: 0.6 });
+
+    // Accept a quest, start an expedition, and queue one expedition.
+    await page.goto("/quests");
+    await page.getByTestId("quest-card-wolf-hunter").getByRole("button", { name: "Accept Quest" }).click();
+    await expect(page.getByTestId("quest-card-wolf-hunter").getByRole("button", { name: "In Progress" })).toBeVisible();
+
+    await page.goto("/expeditions");
+    await page.getByTestId("expedition-card-short-route").getByRole("button", { name: "Start Expedition" }).click();
+    await expect(page.getByTestId("activity-log")).toContainText("Vesperfall Road");
+    await page.getByTestId("expedition-card-rat-burrow").getByRole("button", { name: "Start Expedition" }).click();
+    await expect(page.getByTestId("scheduled-queue")).toContainText("Ashen Rat Burrow");
+
+    const logItems = page.getByTestId("activity-log").locator("li");
+    const scheduledItems = page.getByTestId("scheduled-queue").locator("li");
+    await expect(logItems).toHaveCount(2);
+    await expect(scheduledItems).toHaveCount(1);
+    const namesBefore = await scheduledItems.locator("strong").allTextContents();
+    expect(namesBefore).toEqual(["Ashen Rat Burrow"]);
+    const apiState = await (await page.request.get("/api/activities")).json();
+    const ratBurrow = apiState.scheduled.find((entry: { name: string }) => entry.name === "Ashen Rat Burrow");
+    expect(ratBurrow).toBeDefined();
+    expect(apiState.scheduled.find((entry: { name: string }) => entry.name === "Wolf Hunter")).toBeUndefined();
+
+    const activeItem = logItems.filter({ hasText: "Vesperfall Road" }).filter({ hasText: "Status: ACTIVE" });
+    await expect(activeItem).toContainText("Status: ACTIVE");
+    await expect(activeItem.getByRole("button", { name: "Cancel" })).toHaveCount(0);
+    await expect(activeItem.getByRole("button", { name: /Move .* up|Move .* down/ })).toHaveCount(0);
+    const activeEntry = apiState.log.find((entry: { status: string; activityType: string }) =>
+      entry.status === "ACTIVE" && entry.activityType === "EXPEDITION",
+    );
+    const blockedCancel = await page.request.post("/api/activities", {
+      data: { action: "cancel", entryId: activeEntry.id },
+    });
+
+    expect(blockedCancel.status()).toBe(409);
+    const blockedReorder = await page.request.post("/api/activities", {
+      data: { action: "reorder", entryId: activeEntry.id, position: 0 },
+    });
+    expect(blockedReorder.status()).toBe(409);
+
+    const activeQuest = logItems.filter({ hasText: "Wolf Hunter" }).filter({ hasText: "Status: ACTIVE" });
+    await expect(activeQuest.getByRole("button", { name: "Cancel" })).toHaveCount(0);
+    await expect(activeQuest.getByRole("button", { name: /Move .* up|Move .* down/ })).toHaveCount(0);
+    const activeQuestEntry = apiState.log.find((entry: { status: string; activityType: string }) =>
+      entry.status === "ACTIVE" && entry.activityType === "QUEST",
+    );
+    expect((await page.request.post("/api/activities", {
+      data: { action: "cancel", entryId: activeQuestEntry.id },
+    })).status()).toBe(409);
+    expect((await page.request.post("/api/activities", {
+      data: { action: "reorder", entryId: activeQuestEntry.id, position: 0 },
+    })).status()).toBe(409);
+
+    await scheduledItems.filter({ hasText: "Ashen Rat Burrow" }).getByRole("button", { name: "Cancel" }).click();
+    await expect(scheduledItems).toHaveCount(0);
+    await expect(page.getByTestId("activity-log")).toContainText("Wolf Hunter");
+    await page.reload();
+    await expect(scheduledItems).toHaveCount(0);
+    await expect(page.getByTestId("activity-log")).toContainText("Wolf Hunter");
+    await expect(page.getByTestId("healing-threshold-value")).toContainText("60% HP or less");
+  });
+
+  test("browses merchant stock, purchases an offer and rerolls with Ash Seals", async ({ page }) => {
+    await page.goto("/login");
+    await page.getByLabel(/email/i).fill(testEmail);
+    await page.getByLabel(/password/i).fill(testPassword);
+    await page.getByRole("button", { name: /sign in/i }).click();
+    await expect(page).not.toHaveURL(/\/login/);
+    const dbUrl = loadLocalDbUrl();
+    const prisma = new PrismaClient({ datasources: { db: { url: dbUrl } } });
+    try {
+      const character = await prisma.character.findUniqueOrThrow({ where: { name: testHeroName } });
+      await prisma.character.update({
+        where: { id: character.id },
+        data: { level: 1, goldMinor: 5000, ashSeals: 3, currentLocationSlug: "vesperfall" },
+      });
+    } finally {
+      await prisma.$disconnect();
+    }
+    await page.goto("/shop");
+    const merchantHeading = page.getByRole("heading", { name: "Vesperfall Blacksmith" });
+    await expect(merchantHeading).toBeVisible();
+    const merchantSection = merchantHeading.locator("xpath=..");
+    await expect(merchantSection.locator("article.shop-item")).toHaveCount(8);
+    await merchantSection.locator("article.shop-item").first().getByRole("button", { name: "Purchase" }).click();
+    await expect(merchantSection.locator("article.shop-item")).toHaveCount(8);
+    await merchantSection.getByRole("button", { name: "Reroll all 8 offers" }).click();
+    await expect(merchantSection.getByText("Ash Seals: 2")).toBeVisible();
+    await merchantSection.getByRole("button", { name: "Reroll all 8 offers" }).click();
+    await expect(merchantSection.getByText("Ash Seals: 0")).toBeVisible();
   });
 });

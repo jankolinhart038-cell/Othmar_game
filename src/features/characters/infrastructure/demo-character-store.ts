@@ -30,6 +30,7 @@ export function createDemoCharacter(
     unspentAttributePoints: 0,
     goldMinor: 0,
     ashSeals: 0,
+    currentHp: 180,
     derivedStats: calculateDerivedStats(attributes),
   };
   characters.set(userId, character);

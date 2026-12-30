@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/infrastructure/database/client";
 import { getSession } from "@/infrastructure/auth/session";
 import { AppError } from "@/shared/errors/app-error";
@@ -30,6 +31,7 @@ function toDto(character: {
   unspentAttributePoints: number;
   goldMinor: number;
   ashSeals: number;
+  currentHp?: number;
 }): CharacterDto {
   const attributes = {
     strength: character.strength,
@@ -52,6 +54,7 @@ function toDto(character: {
     unspentAttributePoints: character.unspentAttributePoints,
     goldMinor: character.goldMinor,
     ashSeals: character.ashSeals,
+    currentHp: (character as unknown as { currentHp?: number }).currentHp ?? 180,
     derivedStats: calculateDerivedStats(attributes),
   };
 }
@@ -84,23 +87,33 @@ export async function createCharacter(input: CreateCharacterInput) {
   }
 
   try {
-    const created = await prisma.character.create({
-      data: {
-        userId,
-        name: data.name,
-        race: data.race,
-        appearance: data.appearance,
-        level: 1,
-        xp: 0,
-        ...initialAttributes(),
-        unspentAttributePoints: 0,
-        goldMinor: 0,
-        ashSeals: 0,
-      },
-    });
-    await prisma.characterEvent.create({
-      data: { characterId: created.id, type: "CHARACTER_CREATED", payload: { race: data.race } },
-    });
+    const created = await prisma.$transaction(async (tx) => {
+      const character = await tx.character.create({
+        data: ({
+          userId,
+          name: data.name,
+          race: data.race,
+          appearance: data.appearance,
+          level: 1,
+          xp: 0,
+          ...initialAttributes(),
+          unspentAttributePoints: 0,
+          goldMinor: 0,
+          ashSeals: 0,
+          currentHp: 180,
+        } as never),
+      });
+      await tx.characterEvent.create({
+        data: { characterId: character.id, type: "CHARACTER_CREATED", payload: { race: data.race } },
+      });
+      const vesperfall = await tx.location.findUnique({ where: { slug: "vesperfall" }, select: { id: true } });
+      if (vesperfall) {
+        await tx.characterLocationUnlock.create({
+          data: { characterId: character.id, locationId: vesperfall.id },
+        });
+      }
+      return character;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     return toDto(created);
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "P2002") {
@@ -128,16 +141,36 @@ export async function allocateAttributePoints(input: AllocateAttributeInput) {
   }
 
   return prisma.$transaction(async (tx) => {
-    const current = await tx.character.findUnique({ where: { userId } });
+    const rows = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+      SELECT "id" FROM "Character" WHERE "userId" = ${userId} FOR UPDATE
+    `);
+    if (rows.length === 0) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+    const current = await tx.character.findUnique({ where: { id: rows[0].id } });
     if (!current) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
-    const result = validateAllocation(current, data.attribute, data.points);
-    const updated = await tx.character.update({
-      where: { id: current.id },
+    let result;
+    try {
+      result = validateAllocation(current, data.attribute, data.points);
+    } catch (error) {
+      if (error instanceof RangeError) {
+        throw new AppError(error.message, "INVALID_ALLOCATION", 400);
+      }
+      throw error;
+    }
+    const allocated = await tx.character.updateMany({
+      where: {
+        id: current.id,
+        unspentAttributePoints: current.unspentAttributePoints,
+        [data.attribute]: current[data.attribute],
+      },
       data: {
         [data.attribute]: result[data.attribute],
         unspentAttributePoints: result.unspentAttributePoints,
       },
     });
+    if (allocated.count !== 1) {
+      throw new AppError("Character attribute state changed during allocation. Retry safely.", "ALLOCATION_CONFLICT", 409);
+    }
+    const updated = await tx.character.findUniqueOrThrow({ where: { id: current.id } });
     await tx.characterEvent.create({
       data: {
         characterId: updated.id,
@@ -146,7 +179,7 @@ export async function allocateAttributePoints(input: AllocateAttributeInput) {
       },
     });
     return toDto(updated);
-  });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
 }
 
 export async function grantCharacterXp(characterId: string, xpReward: number) {

@@ -37,7 +37,9 @@ model Character {
   unspentAttributePoints Int                     @default(0)
   goldMinor              Int                     @default(0)
   ashSeals               Int                     @default(0)
+  currentHp              Int                     @default(180)
   currentLocationSlug    String                  @default("vesperfall")
+  expeditionHealingThreshold Float              @default(0.4)
   createdAt              DateTime                @default(now())
   updatedAt              DateTime                @updatedAt
   user                   User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -56,6 +58,12 @@ model Character {
   bossEncounterStates    BossEncounterState[]
   combatRecords          CombatRecord[]
   expeditionOffers       ExpeditionOffer[]
+  merchantStocks         MerchantStock[]
+  merchantRerollStates   MerchantRerollState[]
+  elixirCooldowns        CharacterElixirCooldown[]
+  temporaryStorageItems  TemporaryStorageItem[]
+  notifications          Notification[]
+  locationUnlocks        CharacterLocationUnlock[]
 
   @@index([userId])
 }
@@ -109,10 +117,39 @@ model ItemInstance {
   inventoryEntries   InventoryEntry[]
   equipment          CharacterEquipment?
   activityReward     ActivityReward?
+  temporaryStorage   TemporaryStorageItem?
 
   @@index([templateId, rarity])
   @@index([itemLevel])
   @@index([ownerCharacterId])
+}
+
+model TemporaryStorageItem {
+  id             String       @id @default(cuid())
+  characterId    String
+  itemInstanceId String       @unique
+  depositedAt    DateTime     @default(now())
+  expiresAt      DateTime
+  claimedAt      DateTime?
+  character      Character    @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  item           ItemInstance @relation(fields: [itemInstanceId], references: [id], onDelete: Cascade)
+
+  @@index([characterId, expiresAt])
+}
+
+model Notification {
+  id          String   @id @default(cuid())
+  characterId String
+  type        String
+  itemInstanceId String?
+  dueAt       DateTime
+  createdAt   DateTime @default(now())
+  deliveredAt DateTime?
+  readAt      DateTime?
+  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, type, itemInstanceId])
+  @@index([characterId, dueAt, deliveredAt])
 }
 
 model Inventory {
@@ -220,6 +257,7 @@ model EnemyTemplate {
   abilities              Json                 @default("[]")
   bossPhases             Json                 @default("[]")
   locationSlug           String?
+  storyQuestSlug         String?
   isStoryBoss            Boolean              @default(false)
   failureCooldownSeconds Int                  @default(0)
   difficulty             Int                  @default(1)
@@ -232,6 +270,7 @@ model EnemyTemplate {
 
   @@index([rank, isActive])
   @@index([archetype, isActive])
+  @@index([storyQuestSlug])
 }
 
 model BossEncounterState {
@@ -276,16 +315,99 @@ model Location {
   slug             String               @unique
   name             String
   description      String
+  lore             String               @default("")
+  locationType     LocationType         @default(WILDERNESS)
+  navigationType   String               @default("scene")
+  featureDestination String?
+  x                Float                @default(0)
+  y                Float                @default(0)
+  artwork          String?
+  points           Json                 @default("[]")
+  displayOrder     Int                  @default(0)
+  recommendedMinLevel Int              @default(1)
+  recommendedMaxLevel Int?
+  initiallyUnlocked Boolean             @default(false)
   minLevel         Int                  @default(1)
   unlockRules      Json
   isActive         Boolean              @default(true)
+  lootMinLevel     Int                  @default(1)
+  lootMaxLevel     Int                  @default(100)
   createdAt        DateTime             @default(now())
   updatedAt        DateTime             @updatedAt
   quests           QuestTemplate[]
   expeditions      ExpeditionTemplate[]
   expeditionOffers ExpeditionOffer[]
+  merchants        Merchant[]
+  characterUnlocks CharacterLocationUnlock[]
 
   @@index([isActive])
+}
+
+model Merchant {
+  id          String   @id @default(cuid())
+  slug        String   @unique
+  name        String
+  description String
+  category    MerchantCategory
+  locationId  String
+  itemPool    Json
+  rarityWeights Json
+  rarityCaps  Json
+  isActive    Boolean  @default(true)
+  location    Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  stocks      MerchantStock[]
+  rerollStates MerchantRerollState[]
+
+  @@index([locationId, category, isActive])
+}
+
+model MerchantStock {
+  id          String   @id @default(cuid())
+  characterId String
+  merchantId  String
+  cycleKey    Int
+  offers      Json
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  merchant    Merchant  @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, merchantId, cycleKey])
+  @@index([merchantId, cycleKey])
+}
+
+model MerchantRerollState {
+  id          String   @id @default(cuid())
+  characterId String
+  merchantId  String
+  cycleKey    Int
+  rerollCount Int      @default(0)
+  rarityCapState Json  @default("{}")
+  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  merchant    Merchant  @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, merchantId, cycleKey])
+}
+
+model CharacterElixirCooldown {
+  characterId String
+  elixirType  String
+  cooldownUntil DateTime
+  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+
+  @@id([characterId, elixirType])
+}
+
+model CharacterLocationUnlock {
+  id          String   @id @default(cuid())
+  characterId String
+  locationId  String
+  unlockedAt  DateTime @default(now())
+  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+  location    Location  @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, locationId])
+  @@index([locationId])
 }
 
 model QuestTemplate {
@@ -519,6 +641,13 @@ enum Race {
   MORVATH
 }
 
+enum LocationType {
+  CITY
+  OUTPOST
+  WILDERNESS
+  HOSTILE_ZONE
+}
+
 enum CharacterEventType {
   CHARACTER_CREATED
   ATTRIBUTE_POINTS_ALLOCATED
@@ -560,6 +689,14 @@ enum HandType {
 enum ShopTransactionType {
   PURCHASE
   SALE
+  EXPANSION
+  REROLL
+}
+
+enum MerchantCategory {
+  BLACKSMITH
+  ALCHEMIST
+  SPECIAL
 }
 
 enum ItemRarity {

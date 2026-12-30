@@ -18,7 +18,7 @@ export function templateFromPrisma(record: {
   rank: "NORMAL"|"ELITE"|"BOSS"; archetype: "BEAST"|"WARRIOR"|"TANK"|"ASSASSIN"|"MAGE"|"GUARDIAN"|"BALANCED";
   attackType: "PHYSICAL"|"MAGICAL"; minLevel: number; maxLevel: number;
   statOverrides: unknown; rewardOverrides: unknown; difficulty: number; isActive: boolean; version: number;
-  abilities: unknown; bossPhases: unknown; locationSlug: string | null;
+  abilities: unknown; bossPhases: unknown; locationSlug: string | null; storyQuestSlug?: string | null;
   isStoryBoss: boolean; failureCooldownSeconds: number;
 }): EnemyTemplate {
   const abilities = z.array(enemyAbilitySchema).safeParse(record.abilities);
@@ -43,6 +43,7 @@ export function templateFromPrisma(record: {
     abilities: abilities.data,
     bossPhases: bossPhases.data,
     locationSlug: record.locationSlug,
+    storyQuestSlug: record.storyQuestSlug,
     isStoryBoss: record.isStoryBoss,
     failureCooldownSeconds: record.failureCooldownSeconds,
     difficulty: record.difficulty,

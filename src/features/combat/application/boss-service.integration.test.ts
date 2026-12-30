@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { Prisma } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "@/infrastructure/database/client";
 import { assertSafeIntegrationDatabaseEnvironment } from "@/features/items/infrastructure/test-database-safety";
@@ -121,7 +122,12 @@ describe.sequential("PostgreSQL boss encounter authorization and combat reports"
     return { user, character };
   }
 
-  async function createBoss(label: string, options: { story?: boolean; cooldown?: number; powerful?: boolean } = {}) {
+  async function createBoss(label: string, options: {
+    story?: boolean;
+    cooldown?: number;
+    powerful?: boolean;
+    storyQuestSlug?: string;
+  } = {}) {
     const id = `boss-test-${label}-${suffix}`;
     createdBossIds.push(id);
     await prisma.enemyTemplate.create({
@@ -165,11 +171,12 @@ describe.sequential("PostgreSQL boss encounter authorization and combat reports"
           abilityIds: ["test-poison"],
         }],
         locationSlug: "othmars-spire",
+        storyQuestSlug: options.storyQuestSlug ?? null,
         isStoryBoss: options.story ?? true,
         failureCooldownSeconds: options.cooldown ?? 60,
         difficulty: 1,
         isActive: true,
-      },
+      } as Prisma.EnemyTemplateCreateInput & { storyQuestSlug?: string | null },
     });
     return id;
   }
@@ -196,9 +203,46 @@ describe.sequential("PostgreSQL boss encounter authorization and combat reports"
       available: false,
       lockedReason: "The required location or story progression is locked.",
     });
+
     await expect(startBossEncounter({ bossId, idempotencyKey: randomUUID() }))
       .rejects.toMatchObject({ code: "BOSS_LOCKED", status: 409 });
     expect(await prisma.combatRecord.count({ where: { characterId: character.id, encounterType: "BOSS" } })).toBe(0);
+  });
+
+  it("gates a story boss behind its active story quest", async () => {
+    const { user, character } = await createHero("quest-gated");
+    const bossId = await createBoss("quest-gated", {
+      story: true,
+      storyQuestSlug: "main-saga-finale",
+    });
+    authState.userId = user.id;
+    const location = await prisma.location.findUniqueOrThrow({ where: { slug: "othmars-spire" } });
+    const originalUnlockRules = location.unlockRules;
+    await prisma.location.update({
+      where: { id: location.id },
+      data: { unlockRules: { all: [{ type: "MIN_LEVEL", value: 1 }] } },
+    });
+    const listBefore = await getBossEncounters();
+    expect(listBefore.encounters.find((encounter) => encounter.id === bossId)).toMatchObject({
+      available: false,
+      lockedReason: "The story quest for this boss is not active.",
+    });
+    await prisma.questProgress.create({
+      data: {
+        characterId: character.id,
+        questId: "main-saga-finale",
+        status: "ACTIVE",
+        progress: {},
+      },
+    });
+    const listAfter = await getBossEncounters();
+    expect(listAfter.encounters.find((encounter) => encounter.id === bossId)).toMatchObject({
+      available: true,
+    });
+    await prisma.location.update({
+      where: { id: location.id },
+      data: { unlockRules: originalUnlockRules as Prisma.InputJsonValue },
+    });
   });
 
   it("persists a deterministic report and grants one-time rewards despite concurrent replay", async () => {

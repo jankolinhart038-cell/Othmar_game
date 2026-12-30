@@ -39,7 +39,7 @@ export const itemTemplateSchema = z.object({
       context.addIssue({ code: "custom", message: "An equipment template should support four affixes for Legendary items." });
     }
   }
-  if (value.category === "CONSUMABLE" && (!value.stackable || value.maxStackSize < 2)) {
+  if (value.category === "CONSUMABLE" && (!value.stackable || value.maxStackSize < 2 || value.maxStackSize > 25)) {
     context.addIssue({ code: "custom", message: "Consumables must be stackable." });
   }
 });

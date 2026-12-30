@@ -71,6 +71,9 @@ export type ActivityReport = {
   id: string;
   activityType: ActivityType;
   name: string;
+  location: string;
+  difficulty: string;
+  encounterCount: number;
   status: "COMPLETED" | "FAILED";
   startedAt: string;
   completedAt: string;

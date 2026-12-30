@@ -51,7 +51,7 @@ export async function addPendingActivityItemsToInventory(
 
   const inventory = await tx.inventory.upsert({
     where: { characterId },
-    create: { characterId, capacity: 20 },
+    create: { characterId, capacity: 10 },
     update: {},
     include: { entries: { select: { itemInstanceId: true, slotIndex: true } } },
   });

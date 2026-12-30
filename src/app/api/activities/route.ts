@@ -4,8 +4,10 @@ import {
   acceptQuestActivity,
   cancelQueuedActivity,
   claimQuestActivity,
+  getActivityState,
   getActivityReport,
   getAvailableActivities,
+  getHealingThreshold,
   getLocations,
   reorderActivityQueue,
   retryExpeditionActivity,
@@ -25,10 +27,12 @@ export async function GET(request: Request) {
     if (url.searchParams.has("report")) {
       return NextResponse.json({ report: await getActivityReport(url.searchParams.get("report")!) });
     }
+    await resolveDueActivities();
     return NextResponse.json({
       locations: await getLocations(),
       available: await getAvailableActivities(),
-      queue: await resolveDueActivities(),
+      ...await getActivityState(),
+      healingThreshold: await getHealingThreshold(),
     });
   } catch (error) {
     if (error instanceof AppError) return NextResponse.json({ message: error.message }, { status: error.status });
@@ -42,19 +46,24 @@ export async function POST(request: Request) {
     await connection();
     const body = await request.json() as { action: string; entryId?: string; activityId?: string } & Record<string, unknown>;
     if (body.action === "schedule") {
-      return NextResponse.json({ queue: await scheduleActivity(body) });
+      await scheduleActivity(body);
+      return NextResponse.json(await getActivityState());
     }
     if (body.action === "retry") {
-      return NextResponse.json({ queue: await retryExpeditionActivity(body) });
+      await retryExpeditionActivity(body);
+      return NextResponse.json(await getActivityState());
     }
     if (body.action === "cancel") {
-      return NextResponse.json({ queue: await cancelQueuedActivity(body.entryId!) });
+      await cancelQueuedActivity({ entryId: body.entryId });
+      return NextResponse.json(await getActivityState());
     }
     if (body.action === "reorder") {
-      return NextResponse.json({ queue: await reorderActivityQueue(body) });
+      await reorderActivityQueue(body);
+      return NextResponse.json(await getActivityState());
     }
     if (body.action === "resolve") {
-      return NextResponse.json({ queue: await resolveDueActivities() });
+      await resolveDueActivities();
+      return NextResponse.json(await getActivityState());
     }
     if (body.action === "healing") {
       return NextResponse.json({ healing: await updateHealingThreshold(body) });

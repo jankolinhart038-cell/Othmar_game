@@ -18,7 +18,7 @@ const inventories = new Map<string, DemoInventory>();
 function ensure(characterId: string) {
   let inventory = inventories.get(characterId);
   if (!inventory) {
-    inventory = { characterId, capacity: 20, entries: [], equipment: {} };
+    inventory = { characterId, capacity: 10, entries: [], equipment: {} };
     inventories.set(characterId, inventory);
   }
   return inventory;

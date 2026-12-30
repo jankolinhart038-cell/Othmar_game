@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import Image from "next/image";
 
 type RequirementStatus = { type: "MIN_LEVEL" | "QUEST_COMPLETED"; label: string; satisfied: boolean };
@@ -23,10 +23,16 @@ type Location = {
 
 export default function WorldPage() {
   const router = useRouter();
+  const pathname = usePathname();
   const [locations, setLocations] = useState<Location[]>([]);
   const [selected, setSelected] = useState<Location | null>(null);
   const [error, setError] = useState("");
   const [entering, setEntering] = useState(false);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => setSelected(null));
+    return () => window.cancelAnimationFrame(frame);
+  }, [pathname]);
 
   useEffect(() => {
     let active = true;
@@ -56,6 +62,7 @@ export default function WorldPage() {
       const response = await fetch(`/api/world/locations/${location.id}/enter`, { method: "POST" });
       const body = await response.json();
       if (!response.ok) throw new Error(body.message ?? "Location entry was denied.");
+      setSelected(null);
       router.push(body.destination);
     } catch (entryError) {
       setError(entryError instanceof Error ? entryError.message : "Location entry failed.");

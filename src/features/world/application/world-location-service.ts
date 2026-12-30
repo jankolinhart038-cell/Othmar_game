@@ -1,9 +1,9 @@
 import { getCharacter } from "@/features/characters/application/character-service";
-import { hasCompletedQuestForCharacter } from "@/features/activities/application/activity-service";
 import { prisma } from "@/infrastructure/database/client";
 import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode";
 import { AppError } from "@/shared/errors/app-error";
-import { WORLD_LOCATIONS, type LocationState, type WorldLocation } from "../domain/location-registry";
+import { type LocationState, type WorldLocation } from "../domain/location-registry";
+import { getLocationUnlockStatuses, travelToLocation } from "./location-access";
 
 export type WorldLocationView = WorldLocation & {
   state: LocationState;
@@ -15,33 +15,25 @@ export type WorldLocationView = WorldLocation & {
 export async function evaluateLocation(location: WorldLocation): Promise<WorldLocationView> {
   const character = await getCharacter();
   if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
-  const persistedCharacter = usesDemoPersistence()
-    ? null
-    : await prisma.character.findUnique({
+  const persistedCharacter = await prisma.character.findUnique({
         where: { id: character.id },
         select: { currentLocationSlug: true },
       });
-  if (!usesDemoPersistence() && !persistedCharacter) {
+  if (!persistedCharacter) {
     throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
   }
-  const completed = (questId: string) => hasCompletedQuestForCharacter(character.id, questId);
-
-  const requirementStatus = await Promise.all(location.requirements.map(async (requirement) => {
-    if (requirement.type === "MIN_LEVEL") {
-      return {
-        type: requirement.type,
-        label: `Character level ${requirement.value}`,
-        satisfied: character.level >= requirement.value,
-      };
-    }
-    return {
-      type: requirement.type,
-      label: requirement.label,
-      satisfied: await completed(requirement.questId),
-    };
-  }));
-  const unlocked = requirementStatus.every((requirement) => requirement.satisfied);
-  const sagaCompleted = await completed("main-saga-finale");
+  const access = (await getLocationUnlockStatuses(character.id, character.level))
+    .find((item) => item.location.slug === location.id);
+  if (!access) throw new AppError("Location not found.", "LOCATION_NOT_FOUND", 404);
+  const sagaCompleted = (await prisma.questProgress.findFirst({
+    where: {
+      characterId: character.id,
+      status: { in: ["COMPLETED", "CLAIMED"] },
+      quest: { slug: "main-saga-finale" },
+    },
+    select: { id: true },
+  })) !== null;
+  const unlocked = access.unlocked;
   let state: LocationState = unlocked ? "unlocked" : "locked";
   if (location.id === "vesperfall" && !sagaCompleted) state = "current";
   if (sagaCompleted && location.id === "othmars-spire") state = "completed";
@@ -52,7 +44,7 @@ export async function evaluateLocation(location: WorldLocation): Promise<WorldLo
     state,
     unlocked,
     isCurrent: persistedCharacter?.currentLocationSlug === location.id,
-    requirementStatus,
+    requirementStatus: access.requirementStatus,
   };
 }
 
@@ -62,20 +54,62 @@ export async function recordLocationVisit(slug: string) {
   }
   const character = await getCharacter();
   if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
-  const updated = await prisma.character.updateMany({
-    where: { id: character.id },
-    data: { currentLocationSlug: slug },
-  });
-  if (updated.count !== 1) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+  await travelToLocation(character.id, slug);
 }
 
 export async function getWorldLocations(): Promise<WorldLocationView[]> {
-  return Promise.all(WORLD_LOCATIONS.map(evaluateLocation));
+  const character = await getCharacter();
+  if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+  const accesses = await getLocationUnlockStatuses(character.id, character.level);
+  const persistedCharacter = await prisma.character.findUnique({
+    where: { id: character.id },
+    select: { currentLocationSlug: true },
+  });
+  if (!persistedCharacter) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+  const sagaCompleted = (await prisma.questProgress.findFirst({
+    where: {
+      characterId: character.id,
+      status: { in: ["COMPLETED", "CLAIMED"] },
+      quest: { slug: "main-saga-finale" },
+    },
+    select: { id: true },
+  })) !== null;
+  return accesses.map((access) => {
+    const location = access.location;
+    const isCurrent = persistedCharacter.currentLocationSlug === location.slug;
+    let state: LocationState = access.unlocked ? "unlocked" : "locked";
+    if (isCurrent) state = "current";
+    if (sagaCompleted && location.slug === "othmars-spire") state = "completed";
+    if (location.slug === "voidreach" && sagaCompleted) state = access.unlocked ? "completed" : "locked";
+    return {
+      id: location.slug,
+      name: location.name,
+      description: location.description,
+      lore: location.lore,
+      locationType: location.locationType as WorldLocation["locationType"],
+      navigationType: location.navigationType === "feature" ? "feature" : "scene",
+      featureDestination: location.featureDestination ?? undefined,
+      x: location.x,
+      y: location.y,
+      artwork: location.artwork,
+      recommendedMinLevel: location.recommendedMinLevel,
+      recommendedMaxLevel: location.recommendedMaxLevel,
+      initiallyUnlocked: location.initiallyUnlocked,
+      displayOrder: location.displayOrder,
+      requirements: [],
+      points: Array.isArray(location.points) ? location.points as WorldLocation["points"] : [],
+      state,
+      unlocked: access.unlocked,
+      isCurrent,
+      requirementStatus: access.requirementStatus,
+    };
+  });
 }
 
 export async function getWorldLocation(slug: string): Promise<WorldLocationView> {
-  const location = WORLD_LOCATIONS.find((item) => item.id === slug);
+  const locations = await getWorldLocations();
+  const location = locations.find((item) => item.id === slug);
   if (!location) throw new AppError("Location not found.", "LOCATION_NOT_FOUND", 404);
-  return evaluateLocation(location);
+  return location;
 }
 

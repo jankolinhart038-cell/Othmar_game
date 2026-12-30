@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { sellItem } from "@/features/items/application/item-service";
+import { sellItem, sellItems } from "@/features/items/application/item-service";
 import { AppError } from "@/shared/errors/app-error";
 import { ZodError } from "zod";
 
@@ -15,7 +15,10 @@ export async function POST(request: Request) {
     }
     const operationId = headerOperationId ?? bodyOperationId;
     if (!operationId) return NextResponse.json({ message: "Operation id is required." }, { status: 400 });
-    return NextResponse.json({ inventory: await sellItem({ ...body, operationId }) });
+    const inventory = Array.isArray(body.itemInstanceIds)
+      ? await sellItems({ ...body, operationId })
+      : await sellItem({ ...body, operationId });
+    return NextResponse.json({ inventory });
   } catch (error) {
     if (error instanceof ZodError) return NextResponse.json({ message: "Invalid sale request." }, { status: 400 });
     if (error instanceof AppError) return NextResponse.json({ message: error.message }, { status: error.status });

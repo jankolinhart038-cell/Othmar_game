@@ -66,6 +66,7 @@ export const enemyTemplateSchema = z.object({
   abilities: z.array(enemyAbilitySchema).default([]),
   bossPhases: z.array(bossPhaseSchema).default([]),
   locationSlug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).nullable().default(null),
+  storyQuestSlug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).nullable().default(null),
   isStoryBoss: z.boolean().default(false),
   failureCooldownSeconds: z.number().int().nonnegative().default(0),
   isActive: z.boolean().default(true),
@@ -82,7 +83,8 @@ export const enemyTemplateSchema = z.object({
     if (value.rewardOverrides.xpReward === undefined || value.rewardOverrides.goldReward === undefined) {
       context.addIssue({ code: "custom", message: "Boss templates require manual XP and Gold rewards." });
     }
-  } else if (value.bossPhases.length > 0 || value.locationSlug !== null || value.isStoryBoss || value.failureCooldownSeconds > 0) {
+  } else if (value.bossPhases.length > 0 || value.locationSlug !== null
+    || value.storyQuestSlug !== null || value.isStoryBoss || value.failureCooldownSeconds > 0) {
     context.addIssue({ code: "custom", message: "Boss phase, location, and lifecycle settings require a BOSS template." });
   }
   if (new Set(value.abilities.map((ability) => ability.id)).size !== value.abilities.length) {

@@ -1,32 +1,48 @@
 import { Prisma, PrismaClient } from "@prisma/client";
 import { EXPEDITION_DIFFICULTY_PROFILES } from "../src/features/activities/domain/expedition-rules";
+import { WORLD_LOCATIONS } from "../src/features/world/domain/location-registry";
+import { upsertSeedEnemyTemplates } from "./seed-enemies";
 const prisma = new PrismaClient();
 
-const locations = [
-  {
-    id: "vesperfall",
-    slug: "vesperfall",
-    name: "Vesperfall",
-    description: "A frontier settlement surrounded by ash-marked roads.",
-    minLevel: 1,
-    unlockRules: { all: [{ type: "MIN_LEVEL", value: 1 }] },
-    isActive: true,
+const locations = WORLD_LOCATIONS.map((location) => ({
+  id: location.id,
+  slug: location.id,
+  name: location.name,
+  description: location.description,
+  lore: location.lore,
+  locationType: location.locationType,
+  navigationType: location.navigationType,
+  featureDestination: location.featureDestination ?? null,
+  x: location.x,
+  y: location.y,
+  artwork: location.artwork,
+  points: location.points,
+  displayOrder: location.displayOrder,
+  recommendedMinLevel: location.recommendedMinLevel,
+  recommendedMaxLevel: location.recommendedMaxLevel,
+  initiallyUnlocked: location.initiallyUnlocked,
+  minLevel: location.recommendedMinLevel,
+  unlockRules: {
+    all: location.requirements.map((requirement) =>
+      requirement.type === "MIN_LEVEL"
+        ? { type: "MIN_LEVEL", value: requirement.value }
+        : { type: "QUEST_COMPLETED", questId: requirement.questId },
+    ),
   },
-  {
-    id: "mirewatch",
-    slug: "mirewatch",
-    name: "Mirewatch",
-    description: "A watchpost guarding the dangerous wetlands.",
-    minLevel: 8,
-    unlockRules: {
-      all: [
-        { type: "MIN_LEVEL", value: 8 },
-        { type: "QUEST_COMPLETED", questId: "travel-mirewatch" },
-      ],
-    },
-    isActive: true,
-  },
-];
+  isActive: true,
+  lootMinLevel: location.id === "vesperfall" ? 1
+    : location.id === "mirewatch" ? 8
+      : location.id === "nullgard" ? 12
+        : location.id === "pit-of-oaths" ? 5
+          : location.id === "duskrend" ? 14
+            : location.id === "cinderwall" ? 10
+              : location.id === "sunken-vaults" ? 16
+                : location.id === "othmars-spire" ? 20
+                  : 20,
+  lootMaxLevel: location.id === "vesperfall" ? 10
+    : location.id === "mirewatch" ? 50
+      : 100,
+}));
 
 const templates = [
   {
@@ -64,72 +80,10 @@ const templates = [
     id: "health-potion", slug: "health-potion", name: "Crimson Tonic", description: "A stackable restorative tonic.",
     category: "CONSUMABLE" as const, type: "Potion", behavior: "CONSUMABLE" as const,
     equipmentSlot: null, handType: null,
-    stackable: true, maxStackSize: 10, requiredLevel: 1,
+    stackable: true, maxStackSize: 25, requiredLevel: 1,
     baseStats: {}, allowedAffixes: [],
     damageType: null, primaryAttribute: null, minDamage: null, maxDamage: null,
     healingEffect: 25, baseBuyPrice: 20, baseSellPrice: 8, active: true,
-  },
-];
-
-const enemies: Prisma.EnemyTemplateCreateManyInput[] = [
-  {
-    id: "ashen-rat",
-    slug: "ashen-rat",
-    name: "Ashen Rat",
-    description: "A weak scavenger weakened by the ash.",
-    rank: "NORMAL",
-    archetype: "BEAST",
-    attackType: "PHYSICAL",
-    minLevel: 1,
-    maxLevel: 10,
-    statOverrides: {
-      maxHp: 5, minDamage: 1, maxDamage: 1, armor: 0, magicalDefense: 0,
-      evadeChance: 0, criticalChance: 0, criticalDamageMultiplier: 1.4, damageMitigation: 0,
-    },
-    rewardOverrides: { xpReward: 20, goldReward: 8 },
-    difficulty: 1,
-    version: 1,
-    isActive: true,
-  },
-  {
-    id: "corrupted-wolf",
-    slug: "corrupted-wolf",
-    name: "Corrupted Wolf",
-    description: "A lean hunter marked by the ash.",
-    imagePath: "/assets/enemies/wolf.jpeg",
-    rank: "NORMAL",
-    archetype: "BEAST",
-    attackType: "PHYSICAL",
-    minLevel: 1,
-    maxLevel: 30,
-    statOverrides: {
-      maxHp: 40, minDamage: 2, maxDamage: 4, armor: 0, magicalDefense: 0,
-      evadeChance: 0.02, criticalChance: 0.02, criticalDamageMultiplier: 1.4, damageMitigation: 0,
-    },
-    rewardOverrides: { xpReward: 45, goldReward: 20 },
-    difficulty: 2,
-    version: 1,
-    isActive: true,
-  },
-  {
-    id: "alpha-wolf",
-    slug: "alpha-wolf",
-    name: "Alpha Wolf",
-    description: "A seasoned pack leader guarding the frontier.",
-    imagePath: "/assets/enemies/wolf.jpeg",
-    rank: "ELITE",
-    archetype: "BEAST",
-    attackType: "PHYSICAL",
-    minLevel: 5,
-    maxLevel: 50,
-    statOverrides: {
-      maxHp: 90, minDamage: 4, maxDamage: 7, armor: 4, magicalDefense: 2,
-      evadeChance: 0.04, criticalChance: 0.05, criticalDamageMultiplier: 1.5, damageMitigation: 0.02,
-    },
-    rewardOverrides: { xpReward: 100, goldReward: 55 },
-    difficulty: 5,
-    version: 1,
-    isActive: true,
   },
 ];
 
@@ -335,6 +289,111 @@ const quests = [
     isActive: true,
   },
   {
+    id: "mirewatch-q1",
+    locationSlug: "mirewatch",
+    name: "Ash on the Road",
+    slug: "mirewatch-q1",
+    description: "Mirewatch's roads carry fresh ash from the growing demonic threat. Prove the perimeter can be crossed.",
+    prerequisiteIds: ["travel-mirewatch"],
+    enemyTemplateId: "corrupted-wolf",
+    encounterLevel: 8,
+    durationSeconds: 60,
+    requiredLevel: 8,
+    objectives: [{ type: "EXPEDITIONS_COMPLETED", targetId: "mirewatch-perimeter", targetCount: 1, label: "Complete Mirewatch Perimeter" }],
+    rewards: { xp: 80, gold: 40, items: [] },
+    isActive: true,
+  },
+  {
+    id: "mirewatch-q2",
+    locationSlug: "mirewatch",
+    name: "The Century of Silence",
+    slug: "mirewatch-q2",
+    description: "One hundred years ago, the Century of Silence began after a last-resort ritual failed against the demonic threat.",
+    prerequisiteIds: ["mirewatch-q1"],
+    enemyTemplateId: "corrupted-wolf",
+    encounterLevel: 8,
+    durationSeconds: 60,
+    requiredLevel: 8,
+    objectives: [{ type: "ENEMY_DEFEATED", targetId: "corrupted-wolf", targetCount: 2, label: "Defeat two Corrupted Wolves" }],
+    rewards: { xp: 90, gold: 45, items: [] },
+    isActive: true,
+  },
+  {
+    id: "mirewatch-q3",
+    locationSlug: "mirewatch",
+    name: "Runic Foundations",
+    slug: "mirewatch-q3",
+    description: "The failed ritual was not an intentional attempt to erase people's memories. Its runic forces created Valkor and Morvath.",
+    prerequisiteIds: ["mirewatch-q2"],
+    enemyTemplateId: "corrupted-wolf",
+    encounterLevel: 8,
+    durationSeconds: 60,
+    requiredLevel: 8,
+    objectives: [{ type: "EXPEDITIONS_COMPLETED", targetId: "greywater-crossing", targetCount: 1, label: "Complete Greywater Crossing" }],
+    rewards: { xp: 100, gold: 50, items: [] },
+    isActive: true,
+  },
+  {
+    id: "mirewatch-q4",
+    locationSlug: "mirewatch",
+    name: "The Failed Ritual",
+    slug: "mirewatch-q4",
+    description: "Mages and warriors attempted a last-resort ritual against the demonic threat. The ritual failed, and the sacrifice was never an intentional memory-erasure.",
+    prerequisiteIds: ["mirewatch-q3"],
+    enemyTemplateId: "alpha-wolf",
+    encounterLevel: 10,
+    durationSeconds: 60,
+    requiredLevel: 8,
+    objectives: [{ type: "ENEMY_DEFEATED", targetId: "alpha-wolf", targetCount: 1, label: "Defeat an Alpha Wolf" }],
+    rewards: { xp: 110, gold: 55, items: [] },
+    isActive: true,
+  },
+  {
+    id: "mirewatch-q5",
+    locationSlug: "mirewatch",
+    name: "Valkor and Morvath",
+    slug: "mirewatch-q5",
+    description: "Valkor represents order and the sealing of relics. Morvath represents truth and power. Both blame the other for what happened.",
+    prerequisiteIds: ["mirewatch-q4"],
+    enemyTemplateId: "corrupted-wolf",
+    encounterLevel: 10,
+    durationSeconds: 60,
+    requiredLevel: 8,
+    objectives: [{ type: "EXPEDITIONS_COMPLETED", targetId: "hunters-in-the-reeds", targetCount: 1, label: "Complete Hunters in the Reeds" }],
+    rewards: { xp: 120, gold: 60, items: [] },
+    isActive: true,
+  },
+  {
+    id: "mirewatch-q6",
+    locationSlug: "mirewatch",
+    name: "The Growing Haze",
+    slug: "mirewatch-q6",
+    description: "The demonic threat is still growing. Defeat the Lord of the Haze before it can claim Mirewatch.",
+    prerequisiteIds: ["mirewatch-q5"],
+    enemyTemplateId: "lord-of-haze",
+    encounterLevel: 10,
+    durationSeconds: 60,
+    requiredLevel: 10,
+    objectives: [{ type: "ENEMY_DEFEATED", targetId: "lord-of-haze", targetCount: 1, label: "Defeat the Lord of the Haze" }],
+    rewards: { xp: 150, gold: 75, items: [] },
+    isActive: true,
+  },
+  {
+    id: "P1",
+    locationSlug: "mirewatch",
+    name: "Prísaha bez kráľa",
+    slug: "p1",
+    description: "Rhal, Strážca prísahy, reveals the ancient shared runic foundations and the post-ritual Prísaha. Nations once used champion duels to settle disputes instead of open wars.",
+    prerequisiteIds: ["mirewatch-q6"],
+    enemyTemplateId: "corrupted-wolf",
+    encounterLevel: 10,
+    durationSeconds: 60,
+    requiredLevel: 10,
+    objectives: [{ type: "ENEMY_DEFEATED", targetId: "corrupted-wolf", targetCount: 1, label: "Follow Rhal's trail" }],
+    rewards: { xp: 80, gold: 40, items: [] },
+    isActive: true,
+  },
+  {
     id: "wolf-hunter",
     locationSlug: "vesperfall",
     name: "Wolf Hunter",
@@ -415,30 +474,110 @@ async function main() {
         active: template.active,
     })),
   });
-  await prisma.enemyTemplate.createMany({ skipDuplicates: true, data: enemies });
+  await upsertSeedEnemyTemplates(prisma);
   await prisma.itemTemplate.updateMany({
     where: { slug: "iron-sword" },
     data: { imagePath: "/assets/weapons/sword0.png" },
   });
-  await prisma.enemyTemplate.updateMany({
-    where: { slug: { in: ["corrupted-wolf", "alpha-wolf"] } },
-    data: { imagePath: "/assets/enemies/wolf.jpeg" },
-  });
   const locationIds = new Map<string, string>();
   for (const location of locations) {
     const persisted = await prisma.location.upsert({
-      where: { slug: location.slug },
+      where: { id: location.id },
       create: location,
-      update: {
+      update: ({
+        slug: location.slug,
         name: location.name,
         description: location.description,
+        lore: location.lore,
+        locationType: location.locationType,
+        navigationType: location.navigationType,
+        featureDestination: location.featureDestination,
+        x: location.x,
+        y: location.y,
+        artwork: location.artwork,
+        points: location.points,
+        displayOrder: location.displayOrder,
+        recommendedMinLevel: location.recommendedMinLevel,
+        recommendedMaxLevel: location.recommendedMaxLevel,
+        initiallyUnlocked: location.initiallyUnlocked,
         minLevel: location.minLevel,
         unlockRules: location.unlockRules,
         isActive: location.isActive,
-      },
+        lootMinLevel: location.lootMinLevel,
+        lootMaxLevel: location.lootMaxLevel,
+      } as never),
       select: { id: true },
     });
     locationIds.set(location.slug, persisted.id);
+  }
+  const merchants = [
+    {
+      id: "vesperfall-blacksmith",
+      slug: "vesperfall-blacksmith",
+      name: "Vesperfall Blacksmith",
+      description: "Weapons and armor from the frontier workshops.",
+      category: "BLACKSMITH" as const,
+      locationSlug: "vesperfall",
+      itemPool: ["iron-sword", "iron-helm"],
+      rarityWeights: { COMMON: 0.70, UNCOMMON: 0.20, RARE: 0.08, EPIC: 0.019, LEGENDARY: 0.001 },
+      rarityCaps: { EPIC: 1, LEGENDARY: 0 },
+      isActive: true,
+    },
+    {
+      id: "vesperfall-alchemist",
+      slug: "vesperfall-alchemist",
+      name: "Vesperfall Alchemist",
+      description: "Restorative elixirs from the workshop market.",
+      category: "ALCHEMIST" as const,
+      locationSlug: "vesperfall",
+      itemPool: ["health-potion"],
+      rarityWeights: { COMMON: 1, UNCOMMON: 0, RARE: 0, EPIC: 0, LEGENDARY: 0 },
+      rarityCaps: { EPIC: 0, LEGENDARY: 0 },
+      isActive: true,
+    },
+    {
+      id: "mirewatch-blacksmith",
+      slug: "mirewatch-blacksmith",
+      name: "Mirewatch Blacksmith",
+      description: "Hard-worn equipment for the dangerous borderland.",
+      category: "BLACKSMITH" as const,
+      locationSlug: "mirewatch",
+      itemPool: ["iron-sword", "iron-helm"],
+      rarityWeights: { COMMON: 0.65, UNCOMMON: 0.22, RARE: 0.10, EPIC: 0.029, LEGENDARY: 0.001 },
+      rarityCaps: { EPIC: 1, LEGENDARY: 0 },
+      isActive: true,
+    },
+    {
+      id: "mirewatch-alchemist",
+      slug: "mirewatch-alchemist",
+      name: "Mirewatch Alchemist",
+      description: "Restorative elixirs for the road beyond Vesperfall.",
+      category: "ALCHEMIST" as const,
+      locationSlug: "mirewatch",
+      itemPool: ["health-potion"],
+      rarityWeights: { COMMON: 1, UNCOMMON: 0, RARE: 0, EPIC: 0, LEGENDARY: 0 },
+      rarityCaps: { EPIC: 0, LEGENDARY: 0 },
+      isActive: true,
+    },
+  ];
+  for (const merchant of merchants) {
+    const locationId = locationIds.get(merchant.locationSlug);
+    if (!locationId) throw new Error(`Missing merchant location: ${merchant.locationSlug}`);
+    const { locationSlug, ...values } = merchant;
+    await prisma.$executeRaw(Prisma.sql`
+      INSERT INTO "Merchant" ("id","slug","name","description","category","locationId","itemPool","rarityWeights","rarityCaps","isActive")
+      VALUES (${values.id}, ${merchant.slug}, ${merchant.name}, ${merchant.description}, CAST(${merchant.category} AS "MerchantCategory"), ${locationId},
+        CAST(${JSON.stringify(values.itemPool)} AS JSONB), CAST(${JSON.stringify(values.rarityWeights)} AS JSONB), CAST(${JSON.stringify(values.rarityCaps)} AS JSONB), ${values.isActive})
+      ON CONFLICT ("slug") DO UPDATE SET
+        "name" = EXCLUDED."name",
+        "description" = EXCLUDED."description",
+        "category" = EXCLUDED."category",
+        "locationId" = EXCLUDED."locationId",
+        "itemPool" = EXCLUDED."itemPool",
+        "rarityWeights" = EXCLUDED."rarityWeights",
+        "rarityCaps" = EXCLUDED."rarityCaps",
+        "isActive" = EXCLUDED."isActive"
+    `);
   }
   for (const expedition of expeditions) {
     const { locationSlug, ...template } = expedition;
@@ -451,14 +590,17 @@ async function main() {
       update: data,
     });
   }
-  await prisma.questTemplate.createMany({
-    skipDuplicates: true,
-    data: quests.map(({ locationSlug, ...quest }) => {
-      const locationId = locationIds.get(locationSlug);
-      if (!locationId) throw new Error(`Missing seed location: ${locationSlug}`);
-      return { ...quest, locationId };
-    }),
-  });
+  for (const quest of quests) {
+    const { id, locationSlug, ...values } = quest;
+    const locationId = locationIds.get(locationSlug);
+    if (!locationId) throw new Error(`Missing seed location: ${locationSlug}`);
+    const data = { ...values, locationId };
+    await prisma.questTemplate.upsert({
+      where: { slug: quest.slug },
+      create: { id, ...data },
+      update: data,
+    });
+  }
 }
 
 main()

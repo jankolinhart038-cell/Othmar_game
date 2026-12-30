@@ -14,7 +14,7 @@ export function validateQueueLimit(entries: QueueEntry[], activityType: Activity
 export function reorderQueue(entries: QueueEntry[], entryId: string, newPosition: number) {
   const queued = entries
     .filter((entry) => entry.status === "QUEUED")
-    .sort((left, right) => left.position - right.position);
+    .sort((left, right) => left.position - right.position || left.id.localeCompare(right.id));
   const index = queued.findIndex((entry) => entry.id === entryId);
   if (index < 0) throw new Error("Only queued activities can be reordered.");
   const bounded = Math.max(0, Math.min(queued.length - 1, newPosition));
@@ -23,5 +23,10 @@ export function reorderQueue(entries: QueueEntry[], entryId: string, newPosition
   queued.forEach((item, position) => {
     item.position = position;
   });
-  return entries;
+  // Return entries ordered by the newly assigned positions; unrelated entries keep
+  // their relative order after the queued entries.
+  return [
+    ...queued,
+    ...entries.filter((entry) => entry.status !== "QUEUED"),
+  ];
 }

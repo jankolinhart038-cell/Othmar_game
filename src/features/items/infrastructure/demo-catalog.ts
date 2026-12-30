@@ -35,7 +35,7 @@ export const DEMO_TEMPLATES: ItemTemplate[] = [
   {
     id: "health-potion", slug: "health-potion", name: "Crimson Tonic", description: "A stackable restorative tonic.",
     category: "CONSUMABLE", type: "Potion", behavior: "CONSUMABLE", equipmentSlot: null,
-    handType: null, stackable: true, maxStackSize: 10, requiredLevel: 1,
+    handType: null, stackable: true, maxStackSize: 25, requiredLevel: 1,
     baseStats: {}, allowedAffixes: [],
     baseBuyPrice: 20, baseSellPrice: 8, active: true,
     healingEffect: 25,
