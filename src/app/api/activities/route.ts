@@ -15,6 +15,8 @@ import {
   scheduleActivity,
   updateHealingThreshold,
   claimStoredActivityRewards,
+  refreshExpeditionEnergyAction,
+  skipExpeditionEncounterCooldown,
 } from "@/features/activities/application/activity-service";
 import { AppError } from "@/shared/errors/app-error";
 
@@ -67,6 +69,16 @@ export async function POST(request: Request) {
     }
     if (body.action === "healing") {
       return NextResponse.json({ healing: await updateHealingThreshold(body) });
+    }
+    if (body.action === "refreshEnergy") {
+      await refreshExpeditionEnergyAction(body);
+      return NextResponse.json(await getActivityState());
+    }
+    if (body.action === "skipCooldown") {
+      return NextResponse.json({
+        skip: await skipExpeditionEncounterCooldown(body),
+        ...await getActivityState(),
+      });
     }
     if (body.action === "claim") {
       return NextResponse.json({ reward: await claimStoredActivityRewards(body.activityId!) });

@@ -11,7 +11,7 @@ type Merchant = {
   offers: Offer[];
   rerollCount: number;
   rerollCost: number;
-  ashSeals: number;
+  ashSeals: string;
   cycleEnd: string;
 };
 

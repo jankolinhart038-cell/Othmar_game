@@ -36,7 +36,7 @@ model Character {
   luck                   Int                     @default(10)
   unspentAttributePoints Int                     @default(0)
   goldMinor              Int                     @default(0)
-  ashSeals               Int                     @default(0)
+  ashSeals               BigInt                  @default(0)
   currentHp              Int                     @default(180)
   currentLocationSlug    String                  @default("vesperfall")
   expeditionHealingThreshold Float              @default(0.4)
@@ -64,6 +64,8 @@ model Character {
   temporaryStorageItems  TemporaryStorageItem[]
   notifications          Notification[]
   locationUnlocks        CharacterLocationUnlock[]
+  ashSealTransactions    AshSealTransaction[]
+  expeditionEnergy       CharacterExpeditionEnergy[]
 
   @@index([userId])
 }
@@ -410,6 +412,39 @@ model CharacterLocationUnlock {
   @@index([locationId])
 }
 
+model AshSealTransaction {
+  id             String   @id @default(cuid())
+  characterId    String
+  direction      String
+  amount         BigInt
+  balanceBefore  BigInt
+  balanceAfter   BigInt
+  sourceType     String
+  sourceReference String?
+  idempotencyKey String
+  metadata       Json?
+  createdAt      DateTime @default(now())
+  character      Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, idempotencyKey])
+  @@index([characterId, createdAt])
+  @@index([sourceType, createdAt])
+}
+
+model CharacterExpeditionEnergy {
+  characterId  String
+  dayKey       String
+  available    Int      @default(100)
+  consumed     Int      @default(0)
+  reserved     Int      @default(0)
+  refreshCount Int      @default(0)
+  updatedAt    DateTime @updatedAt
+  character    Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+
+  @@id([characterId, dayKey])
+  @@index([dayKey])
+}
+
 model QuestTemplate {
   id              String          @id @default(cuid())
   locationId      String
@@ -423,6 +458,9 @@ model QuestTemplate {
   requiredLevel   Int             @default(1)
   objectives      Json            @default("[]")
   rewards         Json
+  ashRewardMin    Int             @default(1)
+  ashRewardMax    Int             @default(1)
+  isFinalLocationQuest Boolean    @default(false)
   isActive        Boolean         @default(true)
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
@@ -579,6 +617,10 @@ model ActivityQueueEntry {
   completedAt     DateTime?
   resultId        String?
   rewardClaimedAt DateTime?
+  reservedEnergy Int       @default(0)
+  energyDayKey    String?
+  energyConsumed  Boolean   @default(false)
+  energyRefunded  Boolean   @default(false)
   character       Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
   retryOfExpedition ExpeditionInstance? @relation("QueuedExpeditionRetry", fields: [retryOfExpeditionId], references: [id], onDelete: SetNull)
 
@@ -612,7 +654,9 @@ model ActivityReward {
   xp             Int                    @default(0)
   gold           Int                    @default(0)
   quantity       Int                    @default(1)
+  ashSeals       BigInt                 @default(0)
   claimed        Boolean                @default(false)
+  itemUnavailable Boolean              @default(false)
   createdAt      DateTime               @default(now())
   character      Character              @relation(fields: [characterId], references: [id], onDelete: Cascade)
   storage        ActivityRewardStorage? @relation(fields: [storageId], references: [id], onDelete: Cascade)

@@ -44,7 +44,7 @@ function bossLockReason(template: EnemyTemplate, state: BossState | null, now: D
 async function availability(
   database: Prisma.TransactionClient | typeof prisma,
   template: EnemyTemplate,
-  character: { id: string; level: number },
+  character: { id: string; level: number; currentLocationSlug: string },
   state: BossState | null,
   now: Date,
 ) {
@@ -68,6 +68,9 @@ async function availability(
     : null;
   if (!lockedReason && (!locationAccess || !locationAccess.unlocked)) {
     lockedReason = "The required location or story progression is locked.";
+  }
+  if (!lockedReason && template.locationSlug && character.currentLocationSlug !== template.locationSlug) {
+    lockedReason = "The character is not at the boss location.";
   }
   return {
     id: template.id,
@@ -174,6 +177,10 @@ export async function startBossEncounter(input: { bossId: unknown; idempotencyKe
         attacker: playerSnapshot,
         defender: toEnemyCombatSnapshot(enemySnapshot, `enemy-${combatId}`),
       });
+      await tx.character.update({
+        where: { id: character.id },
+        data: { currentHp: playerSnapshot.maximumHp },
+      });
       const victory = result.status === "VICTORY";
       const rewards = victory
         ? { xp: enemySnapshot.xpReward, gold: enemySnapshot.goldReward, items: [] }
@@ -238,7 +245,7 @@ export async function startBossEncounter(input: { bossId: unknown; idempotencyKe
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError
-      && (error.code === "P2034" || error.code === "P2002")) {
+      && (error.code === "P2034" || error.code === "P2002" || error.code === "P2010")) {
       throw new AppError("Boss encounter conflicted with another request. Retry safely.", "CONFLICT", 409);
     }
     throw error;

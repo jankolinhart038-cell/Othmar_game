@@ -4,6 +4,7 @@ import { grantXp } from "@/features/characters/domain/progression";
 import { AppError } from "@/shared/errors/app-error";
 import { addPendingActivityItemsToInventory, createPendingActivityItem } from "@/features/items/infrastructure/activity-item-rewards";
 import type { QuestRewards } from "../domain/types";
+import { grantAshSeals } from "@/features/currency/application/ash-seal-service";
 
 const rewardItemSchema = z.object({
   templateId: z.string().min(1),
@@ -14,6 +15,7 @@ const rewardItemSchema = z.object({
 const rewardsSchema = z.object({
   xp: z.number().int().nonnegative().default(0),
   gold: z.number().int().nonnegative().default(0),
+  ashSeals: z.number().int().nonnegative().optional(),
   items: z.array(rewardItemSchema).default([]),
 });
 
@@ -80,6 +82,17 @@ export async function stagePendingActivityRewards(
         storageId: storage.id,
         rewardType: "GOLD",
         gold: rewards.gold,
+      },
+    });
+  }
+  if ((rewards.ashSeals ?? 0) > 0) {
+    await tx.activityReward.create({
+      data: {
+        characterId,
+        activityId,
+        storageId: storage.id,
+        rewardType: "ASH_SEALS",
+        ashSeals: BigInt(rewards.ashSeals ?? 0),
       },
     });
   }
@@ -203,16 +216,47 @@ export async function claimActivityRewardStorage(
 
   const pendingRewards = storage.rewards.filter((reward) => !reward.claimed);
   const itemRewards = pendingRewards.filter((reward) => reward.rewardType === "ITEM");
-  if (itemRewards.some((reward) => !reward.itemInstanceId || !reward.itemInstance)) {
+  const itemRewardIds = itemRewards.map((reward) => reward.itemInstanceId)
+    .filter((id): id is string => Boolean(id));
+  const expiredItemIds = itemRewardIds.length === 0 ? [] : (await tx.$queryRaw<Array<{ itemInstanceId: string }>>(Prisma.sql`
+    SELECT "itemInstanceId" FROM "TemporaryStorageItem"
+    WHERE "itemInstanceId" IN (${Prisma.join(itemRewardIds)})
+      AND "expiresAt" <= ${new Date()}
+  `)).map((row) => row.itemInstanceId);
+  if (expiredItemIds.length > 0) {
+    await tx.activityReward.updateMany({
+      where: { id: { in: itemRewards.filter((reward) =>
+        reward.itemInstanceId && expiredItemIds.includes(reward.itemInstanceId)).map((reward) => reward.id) } },
+      data: { itemUnavailable: true },
+    });
+    await tx.$executeRaw(Prisma.sql`
+      DELETE FROM "TemporaryStorageItem"
+      WHERE "itemInstanceId" IN (${Prisma.join(expiredItemIds)})
+    `);
+    await tx.$executeRaw(Prisma.sql`
+      DELETE FROM "ItemInstance"
+      WHERE "id" IN (${Prisma.join(expiredItemIds)})
+    `);
+  }
+  const unavailableItemRewards = itemRewards.filter((reward) =>
+    reward.itemUnavailable || (reward.itemInstanceId && expiredItemIds.includes(reward.itemInstanceId)));
+  const missingItemRewards = itemRewards.filter((reward) =>
+    !reward.itemUnavailable
+    && !(reward.itemInstanceId && expiredItemIds.includes(reward.itemInstanceId))
+    && (!reward.itemInstanceId || !reward.itemInstance));
+  if (missingItemRewards.length > 0) {
     throw new AppError("A pending reward item is unavailable.", "REWARD_ITEM_UNAVAILABLE", 409);
   }
-  const temporaryIds = new Set(itemRewards.length === 0
+  const temporaryIds = new Set(itemRewardIds.length === 0
     ? []
     : (await tx.$queryRaw<Array<{ itemInstanceId: string }>>(Prisma.sql`
         SELECT "itemInstanceId" FROM "TemporaryStorageItem"
-        WHERE "itemInstanceId" IN (${Prisma.join(itemRewards.map((reward) => reward.itemInstanceId!))})
+        WHERE "itemInstanceId" IN (${Prisma.join(itemRewardIds)})
       `)).map((row) => row.itemInstanceId));
-  const claimableItemRewards = itemRewards.filter((reward) => !temporaryIds.has(reward.itemInstanceId!));
+  const claimableItemRewards = itemRewards.filter((reward) =>
+    !temporaryIds.has(reward.itemInstanceId!)
+    && !reward.itemUnavailable
+    && !(reward.itemInstanceId && expiredItemIds.includes(reward.itemInstanceId)));
   const itemInstanceIds = claimableItemRewards.map((reward) => reward.itemInstanceId!);
   await addPendingActivityItemsToInventory(tx, characterId, itemInstanceIds);
 
@@ -222,12 +266,20 @@ export async function claimActivityRewardStorage(
       claimed: false,
       OR: [
         { rewardType: { not: "ITEM" } },
-        { itemInstanceId: { notIn: [...temporaryIds] } },
+        { id: { in: claimableItemRewards.map((reward) => reward.id) } },
       ],
     },
     data: { claimed: true },
   });
-  if (rewardUpdate.count !== pendingRewards.length - temporaryIds.size) {
+  const unavailableCount = unavailableItemRewards.length;
+  if (rewardUpdate.count !== pendingRewards.length - temporaryIds.size - unavailableCount) {
+    throw new AppError("Rewards already claimed.", "REWARD_CLAIMED", 409);
+  }
+  const unavailableUpdate = await tx.activityReward.updateMany({
+    where: { id: { in: unavailableItemRewards.map((reward) => reward.id) }, claimed: false },
+    data: { claimed: true },
+  });
+  if (unavailableUpdate.count !== unavailableCount) {
     throw new AppError("Rewards already claimed.", "REWARD_CLAIMED", 409);
   }
   const claimedAt = new Date();
@@ -241,6 +293,22 @@ export async function claimActivityRewardStorage(
 
   const xp = pendingRewards.reduce((total, reward) => total + reward.xp, 0);
   const gold = pendingRewards.reduce((total, reward) => total + reward.gold, 0);
+  const ashSeals = pendingRewards
+    .filter((reward) => reward.rewardType === "ASH_SEALS")
+    .reduce((total, reward) => total + reward.ashSeals, BigInt(0));
+  if (ashSeals > BigInt(0)) {
+    await grantAshSeals(
+      tx,
+      characterId,
+      ashSeals,
+      activityId.startsWith("quest:")
+        ? "QUEST_REWARD"
+        : "EXPEDITION_DROP",
+      `activity-reward-ash:${activityId}`,
+      activityId,
+      { activityId },
+    );
+  }
   await grantActivityXpAndGold(tx, characterId, activityId, xp, gold);
   if (questId) {
     await tx.questProgress.updateMany({
@@ -263,6 +331,7 @@ export async function claimActivityRewardStorage(
     storageId: storage.id,
     xp,
     gold,
+    ashSeals: ashSeals.toString(),
     items: claimableItemRewards.map((reward) => ({
       itemInstanceId: reward.itemInstanceId!,
       templateId: reward.itemInstance!.templateId,

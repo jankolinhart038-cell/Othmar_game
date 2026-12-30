@@ -10,6 +10,8 @@ import { createSeededRandom, secureSeed } from "../domain/rng";
 import { toItemTemplate } from "../infrastructure/prisma-item-mapping";
 import { MERCHANT_OFFER_COUNT, rotationCycleKey, rotationCycleStart } from "../domain/merchant-config";
 import type { ItemRarity } from "../domain/types";
+import { recordQuestEvent } from "@/features/activities/application/quest-service";
+import { spendAshSeals } from "@/features/currency/application/ash-seal-service";
 
 type MerchantRow = {
   id: string;
@@ -233,7 +235,7 @@ export async function getMerchants() {
       offers: offersSchema.parse(stock.offers),
       rerollCount: state?.rerollCount ?? 0,
       rerollCost: (state?.rerollCount ?? 0) + 1,
-      ashSeals: current.ashSeals,
+      ashSeals: current.ashSeals.toString(),
       cycleEnd: rotationCycleStart(cycleKey + 1).toISOString(),
     });
   }
@@ -247,10 +249,25 @@ export async function purchaseMerchantOffer(input: unknown) {
     operationId: z.string().min(1).max(128),
   }).parse(input);
   const character = await requireCharacter();
-  return prisma.$transaction(async (tx) => {
+  try {
+    return await prisma.$transaction(async (tx) => {
     await tx.$queryRaw(Prisma.sql`
       SELECT "id" FROM "Character" WHERE "id" = ${character.id} FOR UPDATE
     `);
+    const existing = await tx.shopTransaction.findUnique({ where: { operationKey: data.operationId } });
+    if (existing) {
+      if (existing.characterId !== character.id || existing.type !== "PURCHASE") {
+        throw new AppError("Operation key conflicts with an existing operation.", "OPERATION_CONFLICT", 409);
+      }
+      const parameters = existing.parametersSnapshot as { merchantId?: string; offerId?: string; cycleKey?: number } | null;
+      if (
+        parameters?.merchantId !== data.merchantId
+        || parameters?.offerId !== data.offerId
+      ) {
+        throw new AppError("Operation key was used with different parameters.", "OPERATION_CONFLICT", 409);
+      }
+      return buildInventory(tx, character.id);
+    }
     const current = await currentCharacterLocation(character.id);
     const merchant = await merchantDb(tx).findFirst({
       where: { id: data.merchantId, isActive: true, location: { slug: current.currentLocationSlug, isActive: true } },
@@ -262,8 +279,6 @@ export async function purchaseMerchantOffer(input: unknown) {
     const offers = offersSchema.parse(stock.offers);
     const offer = offers.find((item) => item.id === data.offerId);
     if (!offer || offer.cycleKey !== cycleKey) throw new AppError("This merchant offer has expired.", "MERCHANT_OFFER_EXPIRED", 409);
-    const existing = await tx.shopTransaction.findUnique({ where: { operationKey: data.operationId } });
-    if (existing) return buildInventory(tx, character.id);
     const templateRow = await tx.itemTemplate.findFirst({
       where: { active: true, OR: [{ id: offer.templateId }, { slug: offer.templateId }] },
     });
@@ -350,8 +365,34 @@ export async function purchaseMerchantOffer(input: unknown) {
         parametersSnapshot: { merchantId: merchant.id, offerId: offer.id, cycleKey },
       },
     });
+    await recordQuestEvent(tx, {
+      characterId: character.id,
+      sourceKey: `merchant-purchase:${data.operationId}`,
+      eventType: "item.acquired",
+      targetId: template.id,
+    });
     return buildInventory(tx, character.id);
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError
+      && (error.code === "P2034" || error.code === "P2010" || error.code === "P2002")) {
+      const replay = await prisma.$transaction(async (tx) => {
+        const existing = await tx.shopTransaction.findUnique({ where: { operationKey: data.operationId } });
+        if (!existing) return null;
+        if (existing.characterId !== character.id || existing.type !== "PURCHASE") {
+          throw new AppError("Operation key conflicts with an existing operation.", "OPERATION_CONFLICT", 409);
+        }
+        const parameters = existing.parametersSnapshot as { merchantId?: string; offerId?: string } | null;
+        if (parameters?.merchantId !== data.merchantId || parameters?.offerId !== data.offerId) {
+          throw new AppError("Operation key was used with different parameters.", "OPERATION_CONFLICT", 409);
+        }
+        return buildInventory(tx, character.id);
+      });
+      if (replay) return replay;
+      throw new AppError("The merchant purchase conflicted with another request. Retry safely.", "CONFLICT", 409);
+    }
+    throw error;
+  }
 }
 
 async function buildInventory(tx: Prisma.TransactionClient, characterId: string) {
@@ -365,10 +406,27 @@ async function buildInventory(tx: Prisma.TransactionClient, characterId: string)
 export async function rerollMerchantStock(input: unknown) {
   const data = z.object({ merchantId: z.string(), operationId: z.string().min(1).max(128) }).parse(input);
   const character = await requireCharacter();
-  return prisma.$transaction(async (tx) => {
+  try {
+    return await prisma.$transaction(async (tx) => {
     await tx.$queryRaw(Prisma.sql`
       SELECT "id" FROM "Character" WHERE "id" = ${character.id} FOR UPDATE
     `);
+    const existing = await tx.shopTransaction.findUnique({ where: { operationKey: data.operationId } });
+    if (existing) {
+      if (existing.characterId !== character.id || existing.type !== "REROLL") {
+        throw new AppError("Operation key conflicts with an existing operation.", "OPERATION_CONFLICT", 409);
+      }
+      const parameters = existing.parametersSnapshot as { merchantId?: string; cycleKey?: number } | null;
+      if (parameters?.merchantId !== data.merchantId) {
+        throw new AppError("Operation key was used with different parameters.", "OPERATION_CONFLICT", 409);
+      }
+      const snapshot = existing.templateSnapshot as { offers?: unknown; rerollCount?: number } | null;
+      return {
+        offers: snapshot?.offers ? offersSchema.parse(snapshot.offers) : [],
+        rerollCount: snapshot?.rerollCount ?? 0,
+        rerollCost: (snapshot?.rerollCount ?? 0) + 1,
+      };
+    }
     const current = await currentCharacterLocation(character.id);
     const merchant = await merchantDb(tx).findFirst({
       where: { id: data.merchantId, isActive: true, location: { slug: current.currentLocationSlug, isActive: true } },
@@ -376,17 +434,31 @@ export async function rerollMerchantStock(input: unknown) {
     });
     if (!merchant) throw new AppError("Merchant not found at current location.", "MERCHANT_NOT_FOUND", 404);
     const cycleKey = rotationCycleKey();
-    const stock = await ensureStock(tx, character.id, merchant, merchant.location, current.level, cycleKey);
+    await ensureStock(tx, character.id, merchant, merchant.location, current.level, cycleKey);
     const state = await stateDb(tx).findUnique({
       where: { characterId_merchantId_cycleKey: { characterId: character.id, merchantId: merchant.id, cycleKey } },
     });
     const cost = (state?.rerollCount ?? 0) + 1;
-    const currentCharacter = await tx.character.findUnique({ where: { id: character.id }, select: { ashSeals: true } });
-    if (!currentCharacter || currentCharacter.ashSeals < cost) {
-      throw new AppError("Insufficient Ash Seals.", "INSUFFICIENT_ASH_SEALS", 402);
+    const currency = await spendAshSeals(
+      tx,
+      character.id,
+      BigInt(cost),
+      "MERCHANT_REROLL",
+      `merchant-reroll:${data.operationId}`,
+      merchant.id,
+      { cycleKey },
+    );
+    if (currency.replayed) {
+      const snapshot = await tx.shopTransaction.findUnique({ where: { operationKey: data.operationId } });
+      if (snapshot) {
+        const rerollSnapshot = snapshot.templateSnapshot as { offers?: unknown; rerollCount?: number } | null;
+        return {
+          offers: rerollSnapshot?.offers ? offersSchema.parse(rerollSnapshot.offers) : [],
+          rerollCount: rerollSnapshot?.rerollCount ?? 0,
+          rerollCost: (rerollSnapshot?.rerollCount ?? 0) + 1,
+        };
+      }
     }
-    const existing = await tx.shopTransaction.findUnique({ where: { operationKey: data.operationId } });
-    if (existing) return { offers: offersSchema.parse(stock.offers), rerollCount: state?.rerollCount ?? 0 };
     const capState = {
       epicUsed: (state?.rarityCapState as { epicUsed?: number } | null)?.epicUsed ?? 0,
       legendaryUsed: (state?.rarityCapState as { legendaryUsed?: number } | null)?.legendaryUsed ?? 0,
@@ -401,10 +473,6 @@ export async function rerollMerchantStock(input: unknown) {
       create: { characterId: character.id, merchantId: merchant.id, cycleKey, rerollCount: 1, rarityCapState: asJson(capState) },
       update: { rerollCount: { increment: 1 }, rarityCapState: asJson(capState) },
     });
-    await tx.character.update({
-      where: { id: character.id },
-      data: { ashSeals: currentCharacter.ashSeals - cost },
-    });
     await tx.shopTransaction.create({
       data: {
         characterId: character.id,
@@ -412,12 +480,41 @@ export async function rerollMerchantStock(input: unknown) {
         operationKey: data.operationId,
         quantity: 8,
         amount: cost,
-        currencyBefore: currentCharacter.ashSeals,
-        currencyAfter: currentCharacter.ashSeals - cost,
-        templateSnapshot: { type: "MERCHANT_REROLL", merchantId: merchant.id, cycleKey },
+        templateSnapshot: {
+          type: "MERCHANT_REROLL",
+          merchantId: merchant.id,
+          cycleKey,
+          offers,
+          rerollCount: (state?.rerollCount ?? 0) + 1,
+        },
         parametersSnapshot: { merchantId: merchant.id, cycleKey },
       },
     });
     return { offers, rerollCount: (state?.rerollCount ?? 0) + 1, rerollCost: (state?.rerollCount ?? 0) + 2 };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError
+      && (error.code === "P2034" || error.code === "P2010" || error.code === "P2002")) {
+      const replay = await prisma.$transaction(async (tx) => {
+        const existing = await tx.shopTransaction.findUnique({ where: { operationKey: data.operationId } });
+        if (!existing) return null;
+        if (existing.characterId !== character.id || existing.type !== "REROLL") {
+          throw new AppError("Operation key conflicts with an existing operation.", "OPERATION_CONFLICT", 409);
+        }
+        const parameters = existing.parametersSnapshot as { merchantId?: string } | null;
+        if (parameters?.merchantId !== data.merchantId) {
+          throw new AppError("Operation key was used with different parameters.", "OPERATION_CONFLICT", 409);
+        }
+        const snapshot = existing.templateSnapshot as { offers?: unknown; rerollCount?: number } | null;
+        return {
+          offers: snapshot?.offers ? offersSchema.parse(snapshot.offers) : [],
+          rerollCount: snapshot?.rerollCount ?? 0,
+          rerollCost: (snapshot?.rerollCount ?? 0) + 1,
+        };
+      });
+      if (replay) return replay;
+      throw new AppError("The merchant reroll conflicted with another request. Retry safely.", "CONFLICT", 409);
+    }
+    throw error;
+  }
 }

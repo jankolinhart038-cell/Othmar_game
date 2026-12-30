@@ -105,6 +105,7 @@ export type QuestRewardItem = {
 export type QuestRewards = {
   xp: number;
   gold: number;
+  ashSeals?: number;
   items: QuestRewardItem[];
 };
 

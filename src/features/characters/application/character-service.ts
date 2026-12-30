@@ -30,8 +30,9 @@ function toDto(character: {
   luck: number;
   unspentAttributePoints: number;
   goldMinor: number;
-  ashSeals: number;
+  ashSeals: bigint | number | string;
   currentHp?: number;
+  currentLocationSlug: string;
 }): CharacterDto {
   const attributes = {
     strength: character.strength,
@@ -53,8 +54,9 @@ function toDto(character: {
     ...attributes,
     unspentAttributePoints: character.unspentAttributePoints,
     goldMinor: character.goldMinor,
-    ashSeals: character.ashSeals,
+    ashSeals: character.ashSeals.toString(),
     currentHp: (character as unknown as { currentHp?: number }).currentHp ?? 180,
+    currentLocationSlug: character.currentLocationSlug,
     derivedStats: calculateDerivedStats(attributes),
   };
 }
@@ -99,7 +101,7 @@ export async function createCharacter(input: CreateCharacterInput) {
           ...initialAttributes(),
           unspentAttributePoints: 0,
           goldMinor: 0,
-          ashSeals: 0,
+          ashSeals: BigInt(0),
           currentHp: 180,
         } as never),
       });

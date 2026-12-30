@@ -3,22 +3,18 @@ import { Prisma } from "@prisma/client";
 import { getSession } from "@/infrastructure/auth/session";
 import { getCharacter as getCharacterOverview } from "@/features/characters/application/character-service";
 import { AppError } from "@/shared/errors/app-error";
-import { getDemoTemplate, DEMO_TEMPLATES } from "../infrastructure/demo-catalog";
+import { DEMO_TEMPLATES } from "../infrastructure/demo-catalog";
 import {
-  addDemoItem,
   equipDemoItem,
   getDemoInventory,
-  removeDemoItem,
   unequipDemoItem,
 } from "../infrastructure/demo-item-store";
-import { setDemoCharacter } from "@/features/characters/infrastructure/demo-character-store";
 import { usesDemoPersistence } from "@/infrastructure/database/persistence-mode";
 import type { EquipmentSlot } from "../domain/types";
 import {
   equipPersistedItem,
   getPersistedInventory,
   getPersistedShop,
-  purchasePersistedItem,
   sellPersistedItem,
   unequipPersistedItem,
   claimTemporaryStorageItem,
@@ -28,9 +24,8 @@ import {
   expandPersistedInventory,
   sellPersistedItems,
 } from "../infrastructure/prisma-item-repository";
-import { buildCombatSnapshotWithEquipment } from "@/features/combat/application/combat-snapshot";
+import { buildCombatSnapshot, buildCombatSnapshotWithEquipment } from "@/features/combat/application/combat-snapshot";
 import { prisma } from "@/infrastructure/database/client";
-import { calculateDerivedStats } from "@/features/characters/domain/derived-stats";
 import { ELIXIR_COOLDOWN_SECONDS } from "../domain/merchant-config";
 
 const shopSchema = z.object({ templateId: z.string().min(1).max(80), operationId: z.string().min(1).max(128) });
@@ -96,6 +91,9 @@ export async function sellItems(input: unknown) {
     operationId: z.string().min(1).max(128),
   }).parse(input);
   const { character } = await requireCharacter();
+  if (usesDemoItems()) {
+    throw new AppError("Demo sales require a configured merchant location.", "MERCHANT_NOT_AVAILABLE", 409);
+  }
   return sellPersistedItems(character.id, itemInstanceIds, operationId);
 }
 
@@ -115,6 +113,9 @@ export async function useItem(input: unknown) {
       || !entry.item.template.healingEffect || entry.item.template.healingEffect <= 0) {
       throw new AppError("This item cannot be used.", "ITEM_NOT_USABLE", 409);
     }
+    if (entry.item.template.requiredLevel > character.level) {
+      throw new AppError("Character level is insufficient.", "LEVEL_REQUIRED", 409);
+    }
     const now = new Date();
     const cooldown = await tx.characterElixirCooldown.findUnique({
       where: { characterId_elixirType: { characterId: character.id, elixirType: entry.item.template.type } },
@@ -124,14 +125,13 @@ export async function useItem(input: unknown) {
     }
     const current = await tx.character.findUnique({
       where: { id: character.id },
-      select: { strength: true, agility: true, intelligence: true, endurance: true, luck: true },
     });
     if (!current) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
     const hpRows = await tx.$queryRaw<Array<{ currentHp: number }>>(Prisma.sql`
       SELECT "currentHp" FROM "Character" WHERE "id" = ${character.id}
     `);
     const currentHp = hpRows[0]?.currentHp ?? 180;
-    const maximumHp = calculateDerivedStats(current).maximumHp;
+    const maximumHp = (await buildCombatSnapshot(current, tx)).maximumHp;
     if (currentHp >= maximumHp) {
       throw new AppError("HP is already full.", "HP_FULL", 409);
     }
@@ -209,43 +209,20 @@ export async function getShop() {
 }
 
 export async function buyItem(input: unknown) {
-  const { templateId, operationId } = shopSchema.parse(input);
-  requirePersistentDatabase();
-  const { session, character } = await requireCharacter();
-  if (!usesDemoItems()) return purchasePersistedItem(character.id, templateId, operationId);
-  const template = getDemoTemplate(templateId);
-  if (!template?.active) throw new AppError("Item template is unavailable.", "ITEM_UNAVAILABLE", 404);
-  if (character.goldMinor < template.baseBuyPrice) throw new AppError("Insufficient gold.", "INSUFFICIENT_GOLD", 402);
-  const inventory = getDemoInventory(character.id);
-  const existingStack = inventory.entries.find((entry) => entry.templateId === templateId && entry.stackable);
-  if (!existingStack && inventory.entries.length >= inventory.capacity) {
-    throw new AppError("Inventory capacity exceeded.", "INVENTORY_FULL", 409);
-  }
-
-  addDemoItem(character.id, templateId, "COMMON", character.level);
-  setDemoCharacter(session.sub, {
-    ...character,
-    goldMinor: character.goldMinor - template.baseBuyPrice,
-  });
-  return getDemoInventory(character.id);
+  shopSchema.parse(input);
+  throw new AppError(
+    "Generic shop purchases are disabled. Use the configured NPC merchant endpoint.",
+    "LEGACY_SHOP_DISABLED",
+    410,
+  );
 }
 
 export async function sellItem(input: unknown) {
   const { itemInstanceId, operationId } = sellSchema.parse(input);
   requirePersistentDatabase();
-  const { session, character } = await requireCharacter();
+  const { character } = await requireCharacter();
   if (!usesDemoItems()) return sellPersistedItem(character.id, itemInstanceId, operationId);
-  const inventory = getDemoInventory(character.id);
-  const item = inventory.entries.find((entry) => entry.id === itemInstanceId);
-  if (!item) throw new AppError("Item is not owned or is equipped.", "ITEM_NOT_FOUND", 404);
-  if (item.equippedSlot) throw new AppError("Unequip the item before selling.", "ITEM_EQUIPPED", 409);
-
-  removeDemoItem(character.id, itemInstanceId, 1);
-  setDemoCharacter(session.sub, {
-    ...character,
-    goldMinor: character.goldMinor + item.baseSellPrice,
-  });
-  return getDemoInventory(character.id);
+  throw new AppError("Demo sales require a configured merchant location.", "MERCHANT_NOT_AVAILABLE", 409);
 }
 
 export async function equipItem(input: unknown) {

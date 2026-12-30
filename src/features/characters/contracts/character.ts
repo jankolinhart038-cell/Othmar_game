@@ -19,8 +19,9 @@ export type CharacterDto = {
   luck: number;
   unspentAttributePoints: number;
   goldMinor: number;
-  ashSeals: number;
+  ashSeals: string;
   currentHp: number;
+  currentLocationSlug: string;
   derivedStats: DerivedStats;
 };
 

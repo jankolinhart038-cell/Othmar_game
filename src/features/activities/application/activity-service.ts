@@ -47,7 +47,17 @@ import {
 import { assertActivityQueueLimit, renumberQueuedEntries, toQueueEntry } from "./activity-queue-limits";
 import { applyAutomaticHealing } from "./activity-healing";
 import { assertLocationUnlocked, getLocationUnlockStatuses } from "@/features/world/application/location-access";
-import { calculateDerivedStats } from "@/features/characters/domain/derived-stats";
+import {
+  consumeExpeditionEnergy,
+  ensureExpeditionEnergy,
+  refundExpeditionEnergy,
+  reserveExpeditionEnergy,
+  refreshExpeditionEnergy,
+  EXPEDITION_MAX_DAILY_ENERGY,
+} from "./expedition-energy";
+import { expeditionCooldownSkipCost } from "./expedition-cooldown";
+import { spendAshSeals } from "@/features/currency/application/ash-seal-service";
+import { rollExpeditionAshSealDrop } from "./expedition-ash-seal-drop";
 
 const scheduleSchema = z.object({
   activityType: z.enum(["QUEST", "EXPEDITION"]),
@@ -59,6 +69,11 @@ const healingSchema = z.object({ thresholdPercent: z.number().min(0).max(1) });
 const cancelSchema = z.object({ entryId: z.string().min(1) });
 const questIdSchema = z.object({ questId: z.string().min(1).max(100) });
 const retryExpeditionSchema = z.object({ expeditionId: z.string().min(1).max(100) });
+const refreshEnergySchema = z.object({ operationId: z.string().min(1).max(128) });
+const skipCooldownSchema = z.object({
+  entryId: z.string().min(1),
+  operationId: z.string().min(1).max(128),
+});
 
 const itemRewardSchema = z.object({
   templateId: z.string().min(1),
@@ -516,7 +531,10 @@ async function readActivityEntries(characterId: string, scope: ActivityEntryScop
           where: { id: { in: instanceIds }, characterId },
           include: {
             template: { select: { name: true, encounterCount: true, location: { select: { name: true } } } },
-            encounters: { select: { scheduledAt: true }, orderBy: { index: "asc" } },
+            encounters: {
+              select: { index: true, scheduledAt: true, resolvedAt: true, status: true },
+              orderBy: { index: "asc" },
+            },
           },
         })
       : Promise.resolve([]),
@@ -559,6 +577,15 @@ async function readActivityEntries(characterId: string, scope: ActivityEntryScop
 
   return entries.map((entry) => {
     const instance = entry.resultId ? byInstance.get(entry.resultId) : undefined;
+    const nowForCost = new Date();
+    const waitingEncounter = instance?.encounters.find((encounter) =>
+      encounter.index === (instance.currentEncounterIndex ?? 0)
+      && encounter.resolvedAt === null
+      && encounter.status === "PENDING",
+    );
+    const cooldownRemainingSeconds = waitingEncounter
+      ? Math.max(0, Math.ceil((waitingEncounter.scheduledAt.getTime() - nowForCost.getTime()) / 1000))
+      : 0;
     const storageKey = entry.resultId
       ?? (entry.activityType === "QUEST" ? `quest:${entry.activityId}` : null);
     const storage = storageKey ? storageByActivity.get(storageKey) : undefined;
@@ -581,6 +608,8 @@ async function readActivityEntries(characterId: string, scope: ActivityEntryScop
       healingThreshold: instance?.healingThreshold ?? null,
       resultId: entry.resultId,
       nextEncounterAt: instance?.nextEncounterAt?.toISOString() ?? null,
+      cooldownRemainingSeconds,
+      cooldownSkipCost: expeditionCooldownSkipCost(cooldownRemainingSeconds),
       endsAt: instance
         ? instance.encounters.at(-1)?.scheduledAt.toISOString() ?? null
         : null,
@@ -607,11 +636,24 @@ async function readActivityQueue(characterId: string) {
 
 export async function getActivityState() {
   const { character } = await requireCharacter();
-  const [log, scheduled] = await Promise.all([
+  const [log, scheduled, energy] = await Promise.all([
     readActivityEntries(character.id, "log"),
     readActivityEntries(character.id, "scheduled"),
+    prisma.$transaction((tx) => ensureExpeditionEnergy(tx, character.id)),
   ]);
-  return { log, scheduled };
+  return {
+    log,
+    scheduled,
+    expeditionEnergy: {
+      available: energy.available,
+      maximum: EXPEDITION_MAX_DAILY_ENERGY,
+      consumed: energy.consumed,
+      reserved: energy.reserved,
+      refreshCount: energy.refreshCount,
+      refreshCost: energy.refreshCount + 1,
+      dayKey: energy.dayKey,
+    },
+  };
 }
 
 async function parseLocationAvailability(characterId: string, level: number) {
@@ -1038,6 +1080,7 @@ async function startNextActivity(
     where: { isActive: true, OR: [{ id: next.activityId }, { slug: next.activityId }] },
   });
   if (!template || character.level < template.minLevel || character.level > template.maxLevel) {
+    await refundExpeditionEnergy(tx, characterId, next);
     await tx.activityQueueEntry.update({
       where: { id: next.id },
       data: { status: "FAILED", completedAt: now },
@@ -1046,6 +1089,11 @@ async function startNextActivity(
   }
   const difficultyValue = next.difficulty ?? "NORMAL";
   if (!isExpeditionDifficulty(difficultyValue)) {
+    await refundExpeditionEnergy(tx, characterId, next);
+    await tx.activityQueueEntry.update({
+      where: { id: next.id },
+      data: { status: "FAILED", completedAt: now },
+    });
     throw new AppError("Expedition difficulty is invalid.", "INVALID_EXPEDITION_CONFIGURATION", 500);
   }
   const difficulty = difficultyValue;
@@ -1069,6 +1117,7 @@ async function startNextActivity(
     rankPlan: config.rankPlan ?? enemySnapshots.map((enemy) => enemy.rank),
   });
   const playerSnapshot = await buildCombatSnapshot(character, tx);
+  await consumeExpeditionEnergy(tx, characterId, next);
   const durations = enemySnapshots.map((enemy) => {
     const rank = expeditionRankSchema.safeParse(enemy.rank);
     if (!rank.success) {
@@ -1175,6 +1224,12 @@ export async function scheduleActivity(input: unknown) {
         character.level,
         data.difficulty ?? "NORMAL",
       );
+      const reservation = await reserveExpeditionEnergy(
+        tx,
+        character.id,
+        data.difficulty ?? "NORMAL",
+        now,
+      );
       await tx.activityQueueEntry.create({
         data: {
           characterId: character.id,
@@ -1185,6 +1240,10 @@ export async function scheduleActivity(input: unknown) {
           position: (maxPosition._max.position ?? -1) + 1,
           status: "QUEUED",
           scheduledAt: now,
+          reservedEnergy: reservation.cost,
+          energyDayKey: reservation.dayKey,
+          energyConsumed: false,
+          energyRefunded: false,
         },
       });
       await startNextActivity(tx, character.id, now);
@@ -1255,6 +1314,7 @@ export async function retryExpeditionActivity(input: unknown) {
         where: { characterId: character.id },
         _max: { position: true },
       });
+      const reservation = await reserveExpeditionEnergy(tx, character.id, difficulty, now);
       await tx.activityQueueEntry.create({
         data: {
           characterId: character.id,
@@ -1266,6 +1326,10 @@ export async function retryExpeditionActivity(input: unknown) {
           position: (maxPosition._max.position ?? -1) + 1,
           status: "QUEUED",
           scheduledAt: now,
+          reservedEnergy: reservation.cost,
+          energyDayKey: reservation.dayKey,
+          energyConsumed: false,
+          energyRefunded: false,
         },
       });
       await startNextActivity(tx, character.id, now);
@@ -1316,6 +1380,9 @@ export async function cancelQueuedActivity(input: unknown) {
     if (!entry) throw new AppError("Activity not found.", "ACTIVITY_NOT_FOUND", 404);
     if (entry.status !== "QUEUED") {
       throw new AppError("Only queued activities can be cancelled.", "ACTIVE_ACTIVITY", 409);
+    }
+    if (entry.activityType === "EXPEDITION") {
+      await refundExpeditionEnergy(tx, character.id, entry);
     }
     await tx.activityQueueEntry.delete({ where: { id: entry.id } });
     if (entry.activityType === "QUEST") {
@@ -1381,6 +1448,88 @@ export async function updateHealingThreshold(input: unknown) {
   return { thresholdPercent: data.thresholdPercent };
 }
 
+export async function refreshExpeditionEnergyAction(input: unknown) {
+  const data = refreshEnergySchema.parse(input);
+  const { character } = await requireCharacter();
+  return retryTransientTransaction(() => prisma.$transaction(async (tx) => {
+    await lockCharacter(tx, character.id);
+    return refreshExpeditionEnergy(tx, character.id, data.operationId);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+}
+
+export async function skipExpeditionEncounterCooldown(input: unknown) {
+  const data = skipCooldownSchema.parse(input);
+  const { character } = await requireCharacter();
+  const now = new Date();
+  return retryTransientTransaction(() => prisma.$transaction(async (tx) => {
+    await lockCharacter(tx, character.id);
+    const entry = await tx.activityQueueEntry.findFirst({
+      where: { id: data.entryId, characterId: character.id, activityType: "EXPEDITION", status: "ACTIVE" },
+    });
+    if (!entry || !entry.resultId) throw new AppError("Active expedition not found.", "EXPEDITION_NOT_ACTIVE", 409);
+    const instance = await tx.expeditionInstance.findUnique({
+      where: { id: entry.resultId },
+    });
+    if (!instance || instance.status !== "ACTIVE") throw new AppError("Expedition is not active.", "EXPEDITION_NOT_ACTIVE", 409);
+    const encounter = await tx.expeditionEncounter.findUnique({
+      where: { expeditionId_index: { expeditionId: instance.id, index: instance.currentEncounterIndex } },
+    });
+    if (!encounter || encounter.resolvedAt) throw new AppError("No encounter cooldown is waiting.", "COOLDOWN_NOT_ACTIVE", 409);
+    const operationKey = `expedition-cooldown-skip:${data.operationId}`;
+    const existingPayment = await tx.ashSealTransaction.findUnique({
+      where: { characterId_idempotencyKey: { characterId: character.id, idempotencyKey: operationKey } },
+    });
+    if (existingPayment) {
+      if (existingPayment.direction !== "SPEND"
+        || existingPayment.sourceType !== "EXPEDITION_COOLDOWN_SKIP"
+        || existingPayment.sourceReference !== encounter.id) {
+        throw new AppError("Ash Seal operation key was reused with different parameters.", "ASH_SEAL_OPERATION_CONFLICT", 409);
+      }
+      const replayRemaining = existingPayment.metadata
+        && typeof existingPayment.metadata === "object"
+        && "remainingSeconds" in existingPayment.metadata
+        ? Number((existingPayment.metadata as { remainingSeconds?: unknown }).remainingSeconds)
+        : 0;
+      return {
+        replayed: true,
+        cost: existingPayment.amount.toString(),
+        remainingSeconds: replayRemaining,
+      };
+    }
+    const remainingSeconds = Math.max(0, Math.ceil((encounter.scheduledAt.getTime() - now.getTime()) / 1000));
+    const cost = expeditionCooldownSkipCost(remainingSeconds);
+    if (cost === 0) {
+      await tx.expeditionEncounter.update({
+        where: { id: encounter.id },
+        data: { scheduledAt: now },
+      });
+      await tx.expeditionInstance.update({
+        where: { id: instance.id },
+        data: { nextEncounterAt: now },
+      });
+      return { replayed: false, cost: 0, remainingSeconds: 0 };
+    }
+    const payment = await spendAshSeals(
+      tx,
+      character.id,
+      BigInt(cost),
+      "EXPEDITION_COOLDOWN_SKIP",
+      `expedition-cooldown-skip:${data.operationId}`,
+      encounter.id,
+      { expeditionId: instance.id, encounterIndex: instance.currentEncounterIndex, remainingSeconds },
+    );
+    await tx.expeditionEncounter.update({
+      where: { id: encounter.id },
+      data: { scheduledAt: now },
+    });
+    await tx.expeditionInstance.update({
+      where: { id: instance.id },
+      data: { nextEncounterAt: now },
+    });
+    return { replayed: payment.replayed, cost, remainingSeconds };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+}
+
 function itemDropsForEncounter(
   seed: string,
   index: number,
@@ -1416,6 +1565,8 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
       include: { template: true },
     });
     if (!instance) return false;
+    const currentCharacter = await tx.character.findUnique({ where: { id: characterId } });
+    if (!currentCharacter) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
     const enemies = parseEnemySnapshots(instance.enemySnapshots);
     const playerSnapshot = parseCombatSnapshot(instance.playerSnapshot);
     const oldResults = parseCombatResults(instance.combatResults);
@@ -1509,7 +1660,7 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
     });
     if (createdCombat.count === 0) return false;
     const healing = victory && !finished
-      ? await applyAutomaticHealing(tx, characterId, postCombatHp, maximumHp, instance.healingThreshold)
+      ? await applyAutomaticHealing(tx, characterId, postCombatHp, maximumHp, instance.healingThreshold, currentCharacter.level)
       : { hp: postCombatHp, sufficient: true, consumedCount: 0 };
     const healingFailed = victory && !finished && !healing.sufficient;
     const loses = !victory || healingFailed;
@@ -1523,6 +1674,7 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
       {
         xp: encounterXp + (finished && victory ? completionBonus.xp : 0),
         gold: encounterGold + (finished && victory ? completionBonus.gold : 0),
+        ashSeals: finished && victory ? rollExpeditionAshSealDrop(instance.seed) : 0,
         items: itemRewards,
       },
       enemy.encounterLevel,
@@ -1602,7 +1754,7 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
       data: {
         status: nextStatus,
         currentEncounterIndex: nextIndex,
-        currentHp: loses ? postCombatHp : finished ? maximumHp : healing.hp,
+        currentHp: finished ? postCombatHp : healing.hp,
         nextEncounterAt,
         completedAt,
         claimedAt: null,
@@ -1611,24 +1763,21 @@ async function resolveOneDueEncounter(characterId: string, expeditionId: string,
       },
     });
 
-    if (finished && victory) {
-      const currentCharacter = await tx.character.findUnique({
-        where: { id: characterId },
-        select: { level: true, strength: true, agility: true, intelligence: true, endurance: true, luck: true },
-      });
-      if (!currentCharacter) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
-      await createOrReuseExpeditionOffer(
-        tx,
-        characterId,
-        instance.template.locationId,
-        currentCharacter.level,
-        now,
-        true,
-      );
+    if (ended) {
       await tx.character.update({
         where: { id: characterId },
-        data: { currentHp: calculateDerivedStats(currentCharacter).maximumHp },
+        data: { currentHp: maximumHp },
       });
+      if (finished && victory) {
+        await createOrReuseExpeditionOffer(
+          tx,
+          characterId,
+          instance.template.locationId,
+          currentCharacter.level,
+          now,
+          true,
+        );
+      }
     }
     if (ended) {
       await tx.activityQueueEntry.updateMany({

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { expeditionDifficultyEnergyCost } from "@/features/activities/domain/expedition-energy-config";
 
 type ExpeditionView = {
   id: string;
@@ -79,6 +80,8 @@ type QueueEntry = {
   healingThreshold: number | null;
   resultId: string | null;
   nextEncounterAt: string | null;
+  cooldownRemainingSeconds: number;
+  cooldownSkipCost: number;
   endsAt: string | null;
   currentEncounterIndex: number;
   encounterCount: number | null;
@@ -120,6 +123,15 @@ type CombatReport = {
 type ActivityStateBody = {
   log?: QueueEntry[];
   scheduled?: QueueEntry[];
+  expeditionEnergy?: {
+    available: number;
+    maximum: number;
+    consumed: number;
+    reserved: number;
+    refreshCount: number;
+    refreshCost: number;
+    dayKey: string;
+  };
 };
 
 function formatRemainingSeconds(targetIso: string | null, nowMs: number) {
@@ -144,6 +156,10 @@ function describeRewards(entry: QueueEntry) {
   return parts.length > 0 ? parts.join(" · ") : "No rewards";
 }
 
+function expeditionEnergyCost(difficulty: ExpeditionView["difficulty"]) {
+  return expeditionDifficultyEnergyCost(difficulty);
+}
+
 export default function ExpeditionsPage() {
   const router = useRouter();
   const [expeditions, setExpeditions] = useState<ExpeditionView[]>([]);
@@ -161,6 +177,7 @@ export default function ExpeditionsPage() {
   const [healingThreshold, setHealingThreshold] = useState(0.4);
   const [healingPercent, setHealingPercent] = useState(40);
   const [characterLevel, setCharacterLevel] = useState(1);
+  const [expeditionEnergy, setExpeditionEnergy] = useState<ActivityStateBody["expeditionEnergy"]>();
   const [nowMs, setNowMs] = useState(() => Date.now());
   const resolvingRef = useRef(false);
   const loadSeqRef = useRef(0);
@@ -168,6 +185,7 @@ export default function ExpeditionsPage() {
   const applyActivityState = useCallback((body: ActivityStateBody) => {
     if (Array.isArray(body.log)) setLog(body.log);
     if (Array.isArray(body.scheduled)) setScheduled(body.scheduled);
+    if (body.expeditionEnergy) setExpeditionEnergy(body.expeditionEnergy);
   }, []);
 
   const load = useCallback(async () => {
@@ -308,6 +326,58 @@ export default function ExpeditionsPage() {
         setSuccess("Queued activity cancelled.");
       } else {
         setError(body.message ?? "Could not cancel activity.");
+      }
+    } catch {
+      setError("Could not connect to the activity service.");
+    } finally {
+      setPendingAction(null);
+    }
+  }
+
+  async function refreshEnergy() {
+    if (pendingAction) return;
+    setPendingAction("refresh-energy");
+    setError("");
+    setSuccess("");
+    try {
+      const operationId = crypto.randomUUID();
+      const response = await fetch("/api/activities", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "refreshEnergy", operationId }),
+      });
+      const body = await response.json();
+      if (response.ok) {
+        applyActivityState(body);
+        setSuccess("Expedition energy refreshed.");
+      } else {
+        setError(body.message ?? "Could not refresh expedition energy.");
+      }
+    } catch {
+      setError("Could not connect to the activity service.");
+    } finally {
+      setPendingAction(null);
+    }
+  }
+
+  async function skipCooldown(entryId: string) {
+    if (pendingAction) return;
+    setPendingAction(`skip:${entryId}`);
+    setError("");
+    setSuccess("");
+    try {
+      const operationId = crypto.randomUUID();
+      const response = await fetch("/api/activities", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "skipCooldown", entryId, operationId }),
+      });
+      const body = await response.json();
+      if (response.ok) {
+        applyActivityState(body);
+        setSuccess("Expedition encounter cooldown skipped.");
+      } else {
+        setError(body.message ?? "Could not skip encounter cooldown.");
       }
     } catch {
       setError("Could not connect to the activity service.");
@@ -471,6 +541,26 @@ export default function ExpeditionsPage() {
         </p>
       )}
 
+      {expeditionEnergy && (
+        <div className="panel" data-testid="expedition-energy">
+          <p>
+            Daily expedition energy: <strong>{expeditionEnergy.available}/{expeditionEnergy.maximum}</strong>
+            {" · "}Reserved: {expeditionEnergy.reserved} · Consumed: {expeditionEnergy.consumed}
+          </p>
+          <p className="muted">
+            EASY 10 · NORMAL 20 · HARD 30 · VERY HARD 40 · Refresh cost: {expeditionEnergy.refreshCost} Ash Seals
+          </p>
+          <button
+            type="button"
+            className="button-primary"
+            disabled={pendingAction !== null}
+            onClick={() => void refreshEnergy()}
+          >
+            Refresh Energy
+          </button>
+        </div>
+      )}
+
       <div className="activity-layout">
         <section>
           <h2>Available Expeditions</h2>
@@ -486,6 +576,8 @@ export default function ExpeditionsPage() {
                 const selectedProfile = expedition.difficultyOptions.find(
                   (option) => option.difficulty === selectedDifficulty,
                 ) ?? expedition.difficultyOptions.find((option) => option.difficulty === "NORMAL");
+                const selectedEnergyCost = expeditionEnergyCost(selectedDifficulty);
+                const insufficientEnergy = (expeditionEnergy?.available ?? 0) < selectedEnergyCost;
                 return (
                   <article
                     className="panel"
@@ -547,6 +639,10 @@ export default function ExpeditionsPage() {
                     <p className="muted">
                       Difficulty modifiers: {Math.round((selectedProfile?.lootChanceMultiplier ?? 1) * 100)}% loot chance.
                     </p>
+                    <p data-testid={`expedition-cost-${expedition.slug}`}>
+                      Energy cost: <strong>{selectedEnergyCost}</strong>
+                      {insufficientEnergy && <span className="form-error"> · Insufficient available energy</span>}
+                    </p>
                     {characterLevel < expedition.recommendedLevel && (
                       <p className="muted">
                         Your level is below the recommended level. This expedition may be difficult.
@@ -561,7 +657,7 @@ export default function ExpeditionsPage() {
                     <button
                       className="button-primary"
                       type="button"
-                      disabled={isBusy || pendingAction !== null}
+                      disabled={isBusy || pendingAction !== null || insufficientEnergy}
                       onClick={() => void scheduleExpedition(expedition.id, selectedDifficulty)}
                     >
                       {isBusy ? "Starting..." : "Start Expedition"}
@@ -610,6 +706,15 @@ export default function ExpeditionsPage() {
                         <p className="muted">
                           Next encounter in: {formatRemainingSeconds(selectedEntry.nextEncounterAt, nowMs)}s
                         </p>
+                      )}
+                      {selectedEntry.status === "ACTIVE" && selectedEntry.nextEncounterAt && (
+                        <button
+                          type="button"
+                          disabled={pendingAction !== null}
+                          onClick={() => void skipCooldown(selectedEntry.id)}
+                        >
+                          Skip Cooldown ({selectedEntry.cooldownSkipCost} Ash Seals)
+                        </button>
                       )}
                       <button type="button" onClick={() => void resolveDue()}>Resolve Now</button>
                     </>
@@ -789,6 +894,15 @@ export default function ExpeditionsPage() {
                               ? ` (Total: ${remainingEnd}s)`
                               : ""}
                           </small>
+                        )}
+                        {entry.cooldownSkipCost > 0 && (
+                          <button
+                            type="button"
+                            disabled={pendingAction !== null}
+                            onClick={() => void skipCooldown(entry.id)}
+                          >
+                            Skip Cooldown ({entry.cooldownSkipCost} Ash Seals)
+                          </button>
                         )}
                         {entry.rewardSummary && (
                           <small>

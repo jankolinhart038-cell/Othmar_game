@@ -579,6 +579,138 @@ test.describe.serial("Quest and Expedition E2E cycle", () => {
     await expect(page.getByTestId("healing-threshold-value")).toContainText("60% HP or less");
   });
 
+  test("displays and reserves expedition energy, refunds cancellation, and refreshes it", async ({ page }) => {
+    await page.goto("/login");
+    await page.getByLabel(/email/i).fill(testEmail);
+    await page.getByLabel(/password/i).fill(testPassword);
+    await page.getByRole("button", { name: /sign in/i }).click();
+    await expect(page).not.toHaveURL(/\/login/);
+
+    const dbUrl = loadLocalDbUrl();
+    const prisma = new PrismaClient({ datasources: { db: { url: dbUrl } } });
+    const character = await prisma.character.findFirstOrThrow({ where: { user: { email: testEmail } } });
+    const dayKey = new Date().toISOString().slice(0, 10);
+    await prisma.activityQueueEntry.deleteMany({ where: { characterId: character.id } });
+    await prisma.expeditionInstance.deleteMany({ where: { characterId: character.id } });
+    await prisma.characterExpeditionEnergy.deleteMany({ where: { characterId: character.id } });
+    await prisma.characterExpeditionEnergy.create({
+      data: { characterId: character.id, dayKey, available: 100, consumed: 0, reserved: 0, refreshCount: 0 },
+    });
+    await prisma.character.update({
+      where: { id: character.id },
+      data: { level: 1, ashSeals: BigInt(2), currentLocationSlug: "vesperfall" },
+    });
+    await prisma.$disconnect();
+
+    await page.goto("/expeditions");
+    await expect(page.getByTestId("expedition-energy")).toContainText("100/100");
+    await expect(page.getByTestId("expedition-energy")).toContainText("VERY HARD 40");
+    const easyCard = page.getByTestId(/expedition-card-/).first();
+    await easyCard.getByLabel(/difficulty/i).selectOption("EASY");
+    await expect(easyCard.getByTestId(/expedition-cost-/)).toContainText("10");
+
+    await easyCard.getByRole("button", { name: "Start Expedition" }).click();
+    await expect(page.getByTestId("expedition-energy")).toContainText("90/100");
+    await easyCard.getByLabel(/difficulty/i).selectOption("HARD");
+    await easyCard.getByRole("button", { name: "Start Expedition" }).click();
+    await expect(page.getByTestId("expedition-energy")).toContainText("60/100");
+    await page.getByTestId("scheduled-queue").getByRole("button", { name: "Cancel" }).first().click();
+    await expect(page.getByTestId("expedition-energy")).toContainText("90/100");
+
+    const refreshPrisma = new PrismaClient({ datasources: { db: { url: dbUrl } } });
+    await refreshPrisma.activityQueueEntry.deleteMany({ where: { characterId: character.id } });
+    await refreshPrisma.expeditionInstance.deleteMany({ where: { characterId: character.id } });
+    await refreshPrisma.characterExpeditionEnergy.update({
+      where: { characterId_dayKey: { characterId: character.id, dayKey } },
+      data: { available: 30, consumed: 40, reserved: 30, refreshCount: 0 },
+    });
+    await refreshPrisma.activityQueueEntry.create({
+      data: {
+        characterId: character.id,
+        activityType: "EXPEDITION",
+        activityId: "short-route",
+        difficulty: "NORMAL",
+        position: 1,
+        status: "QUEUED",
+        reservedEnergy: 30,
+        energyDayKey: dayKey,
+        energyConsumed: false,
+        energyRefunded: false,
+      },
+    });
+    await refreshPrisma.$disconnect();
+    await page.reload();
+    await page.getByRole("button", { name: "Refresh Energy" }).click();
+    await expect(page.getByTestId("expedition-energy")).toContainText("100/100");
+
+    const insufficientPrisma = new PrismaClient({ datasources: { db: { url: dbUrl } } });
+    await insufficientPrisma.activityQueueEntry.deleteMany({ where: { characterId: character.id } });
+    await insufficientPrisma.characterExpeditionEnergy.update({
+      where: { characterId_dayKey: { characterId: character.id, dayKey } },
+      data: { available: 10, consumed: 90, reserved: 0, refreshCount: 0 },
+    });
+    await insufficientPrisma.$disconnect();
+    await page.reload();
+    await page.getByTestId(/expedition-card-/).first().getByLabel(/difficulty/i).selectOption("HARD");
+    await expect(page.getByTestId(/expedition-card-/).first().getByRole("button", { name: "Start Expedition" })).toBeDisabled();
+  });
+
+  test("displays server-priced cooldown skipping and advances an active encounter", async ({ page }) => {
+    await page.goto("/login");
+    await page.getByLabel(/email/i).fill(testEmail);
+    await page.getByLabel(/password/i).fill(testPassword);
+    await page.getByRole("button", { name: /sign in/i }).click();
+    await expect(page).not.toHaveURL(/\/login/);
+
+    const dbUrl = loadLocalDbUrl();
+    const prisma = new PrismaClient({ datasources: { db: { url: dbUrl } } });
+    const character = await prisma.character.findFirstOrThrow({ where: { user: { email: testEmail } } });
+    await prisma.activityQueueEntry.deleteMany({ where: { characterId: character.id } });
+    await prisma.expeditionInstance.deleteMany({ where: { characterId: character.id } });
+    const cooldownDayKey = new Date().toISOString().slice(0, 10);
+    await prisma.characterExpeditionEnergy.deleteMany({ where: { characterId: character.id } });
+    await prisma.characterExpeditionEnergy.create({
+      data: { characterId: character.id, dayKey: cooldownDayKey, available: 100, consumed: 0, reserved: 0, refreshCount: 0 },
+    });
+    await prisma.character.update({
+      where: { id: character.id },
+      data: { ashSeals: BigInt(100), currentLocationSlug: "vesperfall" },
+    });
+    await prisma.$disconnect();
+
+    await page.goto("/expeditions");
+    const scheduleResponse = await page.request.post("/api/activities", {
+      data: {
+        action: "schedule",
+        activityType: "EXPEDITION",
+        activityId: "short-route",
+        difficulty: "NORMAL",
+      },
+    });
+    expect(scheduleResponse.status()).toBe(200);
+
+    const setupPrisma = new PrismaClient({ datasources: { db: { url: dbUrl } } });
+    const instance = await setupPrisma.expeditionInstance.findFirstOrThrow({
+      where: { characterId: character.id, status: "ACTIVE" },
+    });
+    const future = new Date(Date.now() + 301_000);
+    await setupPrisma.$transaction([
+      setupPrisma.expeditionInstance.update({
+        where: { id: instance.id },
+        data: { nextEncounterAt: future },
+      }),
+      setupPrisma.expeditionEncounter.updateMany({
+        where: { expeditionId: instance.id, index: instance.currentEncounterIndex },
+        data: { scheduledAt: future },
+      }),
+    ]);
+    await setupPrisma.$disconnect();
+
+    await page.reload();
+    await page.getByTestId("activity-log").getByRole("button", { name: /Skip Cooldown \([1-9][0-9]* Ash Seals\)/ }).click();
+    await expect(page.getByTestId("activity-log").getByRole("button", { name: /Skip Cooldown/ })).toHaveCount(0);
+  });
+
   test("browses merchant stock, purchases an offer and rerolls with Ash Seals", async ({ page }) => {
     await page.goto("/login");
     await page.getByLabel(/email/i).fill(testEmail);

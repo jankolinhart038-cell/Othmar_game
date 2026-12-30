@@ -12,7 +12,8 @@ import {
 } from "./activity-rewards";
 import { assertActivityQueueLimit } from "./activity-queue-limits";
 import { assertLocationUnlocked } from "@/features/world/application/location-access";
-import { calculateDerivedStats } from "@/features/characters/domain/derived-stats";
+import { buildCombatSnapshot } from "@/features/combat/application/combat-snapshot";
+import { createSeededRandom, secureSeed } from "@/features/items/domain/rng";
 
 const objectiveSchema = z.object({
   type: z.enum(["EXPEDITIONS_COMPLETED", "ENEMY_DEFEATED", "ITEM_ACQUIRED"]),
@@ -190,11 +191,22 @@ export async function recordQuestEvent(
       continue;
     }
 
+    const minAsh = progressRecord.quest.isFinalLocationQuest
+      ? progressRecord.quest.ashRewardMin
+      : 1;
+    const maxAsh = progressRecord.quest.isFinalLocationQuest
+      ? progressRecord.quest.ashRewardMax
+      : 1;
+    const ashRandom = createSeededRandom(`quest-ash:${progressRecord.questId}:${secureSeed()}`);
+    const ashSeals = minAsh >= maxAsh
+      ? minAsh
+      : minAsh + Math.floor(ashRandom() * (maxAsh - minAsh + 1));
+    const baseRewards = parseActivityRewards(progressRecord.quest.rewards);
     const reward = await createActivityRewardStorage(
       tx,
       event.characterId,
       `quest:${progressRecord.questId}`,
-      progressRecord.quest.rewards,
+      { ...baseRewards, ashSeals },
       progressRecord.quest.encounterLevel,
     );
     const completedAt = new Date();
@@ -218,12 +230,12 @@ export async function recordQuestEvent(
     });
     const character = await tx.character.findUnique({
       where: { id: event.characterId },
-      select: { strength: true, agility: true, intelligence: true, endurance: true, luck: true },
     });
     if (character) {
+      const combatSnapshot = await buildCombatSnapshot(character, tx);
       await tx.character.update({
         where: { id: event.characterId },
-        data: { currentHp: calculateDerivedStats(character).maximumHp },
+        data: { currentHp: combatSnapshot.maximumHp },
       });
     }
     if (progressRecord.quest.slug === "p1") {
@@ -296,7 +308,11 @@ export async function getQuestJournal(characterId: string, characterLevel: numbe
         ...objective,
         progress: Math.min(objective.targetCount, progress[String(index)] ?? 0),
       })),
-      rewards: parseActivityRewards(template.rewards),
+      rewards: {
+        ...parseActivityRewards(template.rewards),
+        ashRewardMin: template.ashRewardMin,
+        ashRewardMax: template.ashRewardMax,
+      },
       state,
       acceptedAt: record?.acceptedAt.toISOString() ?? null,
       completedAt: record?.completedAt?.toISOString() ?? null,

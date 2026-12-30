@@ -14,6 +14,22 @@ const equipmentSlots: EquipmentSlot[] = [
   "SPECIAL_1", "SPECIAL_2", "SPECIAL_3",
 ];
 
+async function assertMerchantSaleLocation(tx: Prisma.TransactionClient, characterId: string) {
+  const character = await tx.character.findUnique({
+    where: { id: characterId },
+    select: { currentLocationSlug: true },
+  });
+  if (!character) throw new AppError("Character not found.", "CHARACTER_NOT_FOUND", 404);
+  const location = await tx.location.findUnique({
+    where: { slug: character.currentLocationSlug },
+    include: { merchants: { where: { isActive: true }, select: { id: true } } },
+  });
+  if (!location || !location.isActive || !["CITY", "OUTPOST"].includes(location.locationType)
+    || location.merchants.length === 0) {
+    throw new AppError("No configured merchant is available at the current location.", "MERCHANT_NOT_AVAILABLE", 409);
+  }
+}
+
 
 export function validateOperationKey(operationKey: string) {
   if (typeof operationKey !== "string" || operationKey.trim().length === 0) {
@@ -250,6 +266,11 @@ export async function getTemporaryStorage(characterId: string) {
     WHERE "characterId" = ${characterId} AND "expiresAt" <= ${now}
   `);
   if (expired.length > 0) {
+    await prisma.$executeRaw(Prisma.sql`
+      UPDATE "ActivityReward"
+      SET "itemUnavailable" = true
+      WHERE "itemInstanceId" IN (${Prisma.join(expired.map((row) => row.itemInstanceId))})
+    `);
     await prisma.$executeRaw(Prisma.sql`
       DELETE FROM "TemporaryStorageItem"
       WHERE "characterId" = ${characterId} AND "expiresAt" <= ${now}
@@ -533,6 +554,7 @@ export async function sellPersistedItem(characterId: string, itemInstanceId: str
           throw new AppError("Operation key was used with different parameters.", "OPERATION_CONFLICT", 409);
         return await buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
       }
+      await assertMerchantSaleLocation(tx, characterId);
       const equipped = await tx.characterEquipment.findUnique({
         where: { itemInstanceId },
       });
@@ -750,7 +772,8 @@ export async function sellPersistedItems(
   const key = validateOperationKey(operationKey);
   const uniqueIds = [...new Set(itemInstanceIds)];
   if (uniqueIds.length === 0) throw new AppError("Select at least one item.", "INVALID_SALE", 400);
-  return prisma.$transaction(async (tx) => {
+  try {
+    return await prisma.$transaction(async (tx) => {
     const existing = await tx.shopTransaction.findUnique({ where: { operationKey: key } });
     if (existing) {
       if (existing.characterId !== characterId || existing.type !== "SALE") {
@@ -762,6 +785,7 @@ export async function sellPersistedItems(
       }
       return buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
     }
+    await assertMerchantSaleLocation(tx, characterId);
     const equipped = await tx.characterEquipment.findMany({
       where: { itemInstanceId: { in: uniqueIds } },
       select: { itemInstanceId: true },
@@ -814,5 +838,25 @@ export async function sellPersistedItems(
       },
     });
     return buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError
+      && (error.code === "P2034" || error.code === "P2010" || error.code === "P2002")) {
+      const replay = await prisma.$transaction(async (tx) => {
+        const existing = await tx.shopTransaction.findUnique({ where: { operationKey: key } });
+        if (!existing) return null;
+        if (existing.characterId !== characterId || existing.type !== "SALE") {
+          throw new AppError("Operation key conflicts with an existing operation.", "OPERATION_CONFLICT", 409);
+        }
+        const parameters = existing.parametersSnapshot as { itemInstanceIds?: string[] } | null;
+        if (JSON.stringify(parameters?.itemInstanceIds ?? []) !== JSON.stringify(uniqueIds)) {
+          throw new AppError("Operation key was used with different parameters.", "OPERATION_CONFLICT", 409);
+        }
+        return buildPersistedInventory(tx, await findInventory(tx, characterId), characterId);
+      });
+      if (replay) return replay;
+      throw new AppError("The bulk sale conflicted with another request. Retry safely.", "CONFLICT", 409);
+    }
+    throw error;
+  }
 }

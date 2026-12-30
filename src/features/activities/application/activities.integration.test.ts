@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/infrastructure/database/client";
 import { assertSafeIntegrationDatabaseEnvironment } from "@/features/items/infrastructure/test-database-safety";
-import { equipPersistedItem, purchasePersistedItem } from "@/features/items/infrastructure/prisma-item-repository";
+import { equipPersistedItem, getPersistedInventory, purchasePersistedItem } from "@/features/items/infrastructure/prisma-item-repository";
 import { generateEnemyForEncounter } from "@/features/enemies/application/enemy-service";
 import { GET as resolveActivities } from "@/app/api/internal/activities/resolve/route";
 import { GET as getActivities, POST as postActivities } from "@/app/api/activities/route";
@@ -43,6 +43,7 @@ import {
   updateHealingThreshold,
 } from "./activity-service";
 import { getQuestJournal, recordQuestEvent } from "./quest-service";
+import { claimActivityRewardStorage } from "./activity-rewards";
 import { upsertSeedEnemyTemplates } from "../../../../prisma/seed-enemies";
 import { getCombatReport, getCombatResult } from "@/features/combat/application/combat-service";
 import { WORLD_LOCATIONS } from "@/features/world/domain/location-registry";
@@ -52,6 +53,12 @@ import { getLocationAccess } from "@/features/world/application/location-access"
 import { useItem } from "@/features/items/application/item-service";
 import { getMerchants, purchaseMerchantOffer, rerollMerchantStock } from "@/features/items/application/merchant-service";
 import { claimTemporaryStorageItem } from "@/features/items/infrastructure/prisma-item-repository";
+import {
+  ensureExpeditionEnergy,
+  refundExpeditionEnergy,
+  refreshExpeditionEnergy,
+  reserveExpeditionEnergy,
+} from "./expedition-energy";
 
 describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
   let userId: string;
@@ -217,7 +224,12 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
     }
     await prisma.questTemplate.upsert({
       where: { slug: "travel-mirewatch" },
-      update: {},
+      update: {
+        isFinalLocationQuest: true,
+        ashRewardMin: 5,
+        ashRewardMax: 10,
+        prerequisiteIds: [],
+      },
       create: {
         id: "travel-mirewatch",
         locationId: "vesperfall",
@@ -231,12 +243,20 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
         requiredLevel: 8,
         objectives: [{ type: "ENEMY_DEFEATED", targetId: "corrupted-wolf", targetCount: 1, label: "Defeat a wolf" }],
         rewards: { xp: 0, gold: 0, items: [] },
+        isFinalLocationQuest: true,
+        ashRewardMin: 5,
+        ashRewardMax: 10,
         isActive: true,
       },
     });
     await prisma.questTemplate.upsert({
       where: { slug: "mirewatch-q6" },
-      update: {},
+      update: {
+        isFinalLocationQuest: true,
+        ashRewardMin: 5,
+        ashRewardMax: 10,
+        prerequisiteIds: [],
+      },
       create: {
         id: "mirewatch-q6",
         locationId: "mirewatch",
@@ -250,12 +270,20 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
         requiredLevel: 10,
         objectives: [{ type: "ENEMY_DEFEATED", targetId: "lord-of-haze", targetCount: 1, label: "Defeat the Lord" }],
         rewards: { xp: 150, gold: 75, items: [] },
+        isFinalLocationQuest: true,
+        ashRewardMin: 5,
+        ashRewardMax: 10,
         isActive: true,
       },
     });
     await prisma.questTemplate.upsert({
       where: { slug: "p1" },
-      update: {},
+      update: {
+        isFinalLocationQuest: false,
+        ashRewardMin: 1,
+        ashRewardMax: 1,
+        prerequisiteIds: ["mirewatch-q6"],
+      },
       create: {
         id: "P1",
         locationId: mirewatch.id,
@@ -269,6 +297,9 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
         requiredLevel: 10,
         objectives: [{ type: "ENEMY_DEFEATED", targetId: "corrupted-wolf", targetCount: 1, label: "Follow Rhal's trail" }],
         rewards: { xp: 80, gold: 40, items: [] },
+        isFinalLocationQuest: false,
+        ashRewardMin: 1,
+        ashRewardMax: 1,
         isActive: true,
       },
     });
@@ -393,6 +424,30 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
           minDamage: null,
           maxDamage: null,
           healingEffect: null,
+          baseBuyPrice: 10,
+          baseSellPrice: 4,
+          active: true,
+        },
+        {
+          id: "level-locked-tonic",
+          slug: "level-locked-tonic",
+          name: "Level-Locked Tonic",
+          description: "A test tonic that exceeds the character level.",
+          category: "CONSUMABLE",
+          type: "Potion",
+          behavior: "CONSUMABLE",
+          equipmentSlot: null,
+          handType: null,
+          stackable: true,
+          maxStackSize: 10,
+          requiredLevel: 99,
+          baseStats: {},
+          allowedAffixes: [],
+          damageType: null,
+          primaryAttribute: null,
+          minDamage: null,
+          maxDamage: null,
+          healingEffect: 25,
           baseBuyPrice: 10,
           baseSellPrice: 4,
           active: true,
@@ -777,6 +832,17 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
       }),
       prisma.inventory.updateMany({ where: { characterId }, data: { capacity: 20 } }),
     ]);
+    await prisma.characterExpeditionEnergy.deleteMany({ where: { characterId } });
+    await prisma.characterExpeditionEnergy.create({
+      data: {
+        characterId,
+        dayKey: new Date().toISOString().slice(0, 10),
+        available: 100,
+        consumed: 0,
+        reserved: 0,
+        refreshCount: 0,
+      },
+    });
     const now = new Date();
     await prisma.expeditionOffer.upsert({
       where: { characterId_locationId: { characterId, locationId: "vesperfall" } },
@@ -793,6 +859,106 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
         expiresAt: new Date(now.getTime() + 6 * 60 * 60 * 1000),
       },
     });
+  });
+
+  it("reserves the approved energy cost for every difficulty tier", async () => {
+    const dayKey = new Date().toISOString().slice(0, 10);
+    await prisma.characterExpeditionEnergy.update({
+      where: { characterId_dayKey: { characterId, dayKey } },
+      data: { available: 100, consumed: 0, reserved: 0, refreshCount: 0 },
+    });
+
+    await prisma.$transaction(async (tx) => {
+      for (const [difficulty, cost, available] of [
+        ["EASY", 10, 90],
+        ["NORMAL", 20, 80],
+        ["HARD", 30, 70],
+        ["VERY_HARD", 40, 60],
+      ] as const) {
+        await tx.characterExpeditionEnergy.update({
+          where: { characterId_dayKey: { characterId, dayKey } },
+          data: { available: 100, consumed: 0, reserved: 0 },
+        });
+        const reservation = await reserveExpeditionEnergy(tx, characterId, difficulty);
+        expect(reservation.cost).toBe(cost);
+        expect(reservation.available).toBe(available);
+      }
+    });
+  });
+
+  it("restores energy to 100 minus outstanding reservations and never charges full refresh twice", async () => {
+    const dayKey = new Date().toISOString().slice(0, 10);
+    await prisma.character.update({ where: { id: characterId }, data: { ashSeals: BigInt(100) } });
+    await prisma.characterExpeditionEnergy.update({
+      where: { characterId_dayKey: { characterId, dayKey } },
+      data: { available: 30, consumed: 40, reserved: 30, refreshCount: 0 },
+    });
+    await prisma.activityQueueEntry.create({
+      data: {
+        characterId,
+        activityType: "EXPEDITION",
+        activityId: failedEncounterExpeditionId,
+        difficulty: "NORMAL",
+        position: 1,
+        status: "QUEUED",
+        reservedEnergy: 30,
+        energyDayKey: dayKey,
+        energyConsumed: false,
+        energyRefunded: false,
+      },
+    });
+    const operationId = `energy-refresh-${Date.now()}`;
+    await prisma.$transaction((tx) =>
+      refreshExpeditionEnergy(tx, characterId, operationId),
+    );
+    await prisma.$transaction((tx) =>
+      refreshExpeditionEnergy(tx, characterId, operationId),
+    );
+    const refreshed = await prisma.characterExpeditionEnergy.findUniqueOrThrow({
+      where: { characterId_dayKey: { characterId, dayKey } },
+    });
+    expect(refreshed.available).toBe(70);
+    expect(refreshed.refreshCount).toBe(1);
+    expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).ashSeals).toBe(BigInt(99));
+  });
+
+  it("ignores previous-day reservations in the new-day pool and refunds only the old record", async () => {
+    const oldDay = "2026-12-29";
+    const currentDay = "2026-12-30";
+    await prisma.characterExpeditionEnergy.deleteMany({ where: { characterId } });
+    await prisma.characterExpeditionEnergy.create({
+      data: { characterId, dayKey: oldDay, available: 70, consumed: 0, reserved: 30, refreshCount: 0 },
+    });
+    await prisma.activityQueueEntry.create({
+      data: {
+        characterId,
+        activityType: "EXPEDITION",
+        activityId: failedEncounterExpeditionId,
+        difficulty: "NORMAL",
+        position: 1,
+        status: "QUEUED",
+        reservedEnergy: 30,
+        energyDayKey: oldDay,
+        energyConsumed: false,
+        energyRefunded: false,
+      },
+    });
+    const entry = await prisma.activityQueueEntry.findFirstOrThrow({
+      where: { characterId, status: "QUEUED" },
+    });
+
+    await prisma.$transaction(async (tx) => {
+      const current = await ensureExpeditionEnergy(tx, characterId, new Date(`${currentDay}T12:00:00Z`));
+      expect(current.available).toBe(100);
+      expect(current.reserved).toBe(0);
+      await refundExpeditionEnergy(tx, characterId, entry);
+    });
+    expect((await prisma.characterExpeditionEnergy.findUniqueOrThrow({
+      where: { characterId_dayKey: { characterId, dayKey: oldDay } },
+    })).available).toBe(100);
+    expect((await prisma.characterExpeditionEnergy.findUniqueOrThrow({
+      where: { characterId_dayKey: { characterId, dayKey: currentDay } },
+    })).available).toBe(100);
   });
 
   afterAll(async () => {
@@ -985,7 +1151,7 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
     `);
     await prisma.character.update({
       where: { id: characterId },
-      data: { level: 1, goldMinor: 5000, ashSeals: 3, currentLocationSlug: "vesperfall" },
+      data: { level: 1, goldMinor: 5000, ashSeals: BigInt(3), currentLocationSlug: "vesperfall" },
     });
 
     const first = await getMerchants();
@@ -996,11 +1162,20 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
     const second = await getMerchants();
     expect(second.find((item) => item.id === merchant!.id)?.offers).toEqual(merchant!.offers);
 
+    const purchaseOperationId = `merchant-purchase-${Date.now()}`;
     await purchaseMerchantOffer({
       merchantId: merchant!.id,
       offerId: firstOffer.id,
-      operationId: `merchant-purchase-${Date.now()}`,
+      operationId: purchaseOperationId,
     });
+    const goldAfterPurchase = (await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).goldMinor;
+    await expect(purchaseMerchantOffer({
+      merchantId: merchant!.id,
+      offerId: firstOffer.id,
+      operationId: purchaseOperationId,
+    })).resolves.toBeDefined();
+    expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).goldMinor).toBe(goldAfterPurchase);
+    expect(await prisma.shopTransaction.count({ where: { operationKey: purchaseOperationId } })).toBe(1);
 
     const afterPurchase = await getMerchants();
     const purchasedMerchant = afterPurchase.find((item) => item.id === merchant!.id)!;
@@ -1008,16 +1183,32 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
     expect(purchasedMerchant.offers.find((offer) => offer.slot === firstOffer.slot)?.id)
       .not.toBe(firstOffer.id);
 
+    const rerollOneOperationId = `merchant-reroll-one-${Date.now()}`;
     await rerollMerchantStock({
       merchantId: merchant!.id,
-      operationId: `merchant-reroll-one-${Date.now()}`,
+      operationId: rerollOneOperationId,
     });
-    expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).ashSeals).toBe(2);
+    expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).ashSeals).toBe(BigInt(2));
+    await expect(rerollMerchantStock({
+      merchantId: merchant!.id,
+      operationId: rerollOneOperationId,
+    })).resolves.toBeDefined();
+    expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).ashSeals).toBe(BigInt(2));
+    expect(await prisma.shopTransaction.count({ where: { operationKey: rerollOneOperationId } })).toBe(1);
+    await expect(rerollMerchantStock({
+      merchantId: `${merchant!.id}-different`,
+      operationId: rerollOneOperationId,
+    })).rejects.toMatchObject({ code: "OPERATION_CONFLICT" });
+    await expect(purchaseMerchantOffer({
+      merchantId: merchant!.id,
+      offerId: firstOffer.id,
+      operationId: rerollOneOperationId,
+    })).rejects.toMatchObject({ code: "OPERATION_CONFLICT" });
     await rerollMerchantStock({
       merchantId: merchant!.id,
       operationId: `merchant-reroll-two-${Date.now()}`,
     });
-    expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).ashSeals).toBe(0);
+    expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).ashSeals).toBe(BigInt(0));
     await expect(rerollMerchantStock({
       merchantId: merchant!.id,
       operationId: `merchant-reroll-three-${Date.now()}`,
@@ -1043,8 +1234,8 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
       purchaseMerchantOffer({ merchantId: merchant.id, offerId: offer.id, operationId }),
       purchaseMerchantOffer({ merchantId: merchant.id, offerId: offer.id, operationId }),
     ]);
-    expect(attempts.filter((result) => result.status === "fulfilled")).toHaveLength(1);
-    expect(attempts.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect(attempts.filter((result) => result.status === "fulfilled").length).toBeGreaterThanOrEqual(1);
+    expect(attempts.filter((result) => result.status === "rejected").length).toBeLessThanOrEqual(1);
     expect(await prisma.shopTransaction.count({ where: { operationKey: operationId } })).toBe(1);
 
     await purchasePersistedItem(characterId, "health-potion", `cooldown-potion-${Date.now()}`);
@@ -1130,6 +1321,80 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
         },
       },
     })).toBeTruthy();
+  });
+
+  it("keeps Mirewatch q6 and P1 quest Ash Seal rewards correctly classified and idempotent", async () => {
+    const travelQuest = await prisma.questTemplate.findUniqueOrThrow({ where: { slug: "travel-mirewatch" } });
+    const q6 = await prisma.questTemplate.findUniqueOrThrow({ where: { slug: "mirewatch-q6" } });
+    const p1 = await prisma.questTemplate.findUniqueOrThrow({ where: { slug: "p1" } });
+    await prisma.character.update({
+      where: { id: characterId },
+      data: { level: 10, currentLocationSlug: "mirewatch" },
+    });
+    await prisma.questProgress.create({
+      data: {
+        characterId,
+        questId: travelQuest.id,
+        status: "COMPLETED",
+        progress: { "0": 1 },
+        completedAt: new Date(),
+      },
+    });
+
+    expect(q6.isFinalLocationQuest).toBe(true);
+    expect(q6.ashRewardMin).toBe(5);
+    expect(q6.ashRewardMax).toBe(10);
+    expect(p1.isFinalLocationQuest).toBe(false);
+    expect(p1.ashRewardMin).toBe(1);
+    expect(p1.ashRewardMax).toBe(1);
+
+    await acceptQuestActivity({ questId: "mirewatch-q6" });
+    await recordQuestEvent(prisma, {
+      characterId,
+      sourceKey: "phase3-q6-lord-of-haze",
+      eventType: "enemy.defeated",
+      targetId: "lord-of-haze",
+    });
+    const q6Storage = await prisma.activityRewardStorage.findUniqueOrThrow({
+      where: { characterId_activityId: { characterId, activityId: `quest:${q6.id}` } },
+    });
+    const q6AshRewards = await prisma.activityReward.findMany({
+      where: { storageId: q6Storage.id, rewardType: "ASH_SEALS" },
+    });
+    expect(q6AshRewards).toHaveLength(1);
+    expect(q6AshRewards[0].ashSeals >= BigInt(5) && q6AshRewards[0].ashSeals <= BigInt(10)).toBe(true);
+
+    const q6Claim = await claimQuestActivity({ questId: "mirewatch-q6" });
+    expect(q6AshRewards[0].ashSeals).toBe(BigInt(q6Claim.ashSeals));
+    const q6Repeated = await Promise.allSettled([claimQuestActivity({ questId: "mirewatch-q6" })]);
+    expect(q6Repeated[0].status).toBe("rejected");
+    expect(await prisma.ashSealTransaction.count({
+      where: { characterId, idempotencyKey: `activity-reward-ash:quest:${q6.id}` },
+    })).toBe(1);
+
+    await acceptQuestActivity({ questId: "p1" });
+    await recordQuestEvent(prisma, {
+      characterId,
+      sourceKey: "phase3-p1-corrupted-wolf",
+      eventType: "enemy.defeated",
+      targetId: "corrupted-wolf",
+    });
+    const p1Storage = await prisma.activityRewardStorage.findUniqueOrThrow({
+      where: { characterId_activityId: { characterId, activityId: `quest:${p1.id}` } },
+    });
+    const p1AshRewards = await prisma.activityReward.findMany({
+      where: { storageId: p1Storage.id, rewardType: "ASH_SEALS" },
+    });
+    expect(p1AshRewards).toHaveLength(1);
+    expect(p1AshRewards[0].ashSeals).toBe(BigInt(1));
+
+    const p1Claim = await claimQuestActivity({ questId: "p1" });
+    expect(p1Claim.ashSeals).toBe("1");
+    const p1Repeated = await Promise.allSettled([claimQuestActivity({ questId: "p1" })]);
+    expect(p1Repeated[0].status).toBe("rejected");
+    expect(await prisma.ashSealTransaction.count({
+      where: { characterId, idempotencyKey: `activity-reward-ash:quest:${p1.id}` },
+    })).toBe(1);
   });
 
   it("applies the selected difficulty to persisted enemy stats, rewards and item-drop limits", async () => {
@@ -1287,7 +1552,12 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
     });
     expect(completed.status).toBe("COMPLETED");
     expect(completed.encounters.every((encounter) => encounter.resolvedAt !== null)).toBe(true);
-    expect(completed.currentHp).toBe((instance.playerSnapshot as { maximumHp: number }).maximumHp);
+    const finalEncounter = completed.encounters[completed.encounters.length - 1];
+    const finalCombat = await prisma.combatRecord.findFirstOrThrow({ where: { encounterId: finalEncounter.id } });
+    const finalStates = finalCombat.finalStates as Array<{ remainingHp: number }>;
+    expect(completed.currentHp).toBe(Math.trunc(finalStates[0].remainingHp));
+    expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).currentHp)
+      .toBe((instance.playerSnapshot as { maximumHp: number }).maximumHp);
     expect(await prisma.combatRecord.count({ where: { encounterId: { in: instance.encounters.map((entry) => entry.id) } } })).toBe(3);
     const report = await getActivityReport(instanceId);
     expect(report.combatResults).toHaveLength(3);
@@ -1769,7 +2039,7 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
     expect(finalStates[0].remainingHp).toBeGreaterThanOrEqual(0);
     expect(finalStates[0].remainingHp).toBeLessThan(maximumHp);
     expect(defeated.currentHp).toBe(Math.trunc(finalStates[0].remainingHp));
-    expect(defeated.currentHp).not.toBe(maximumHp);
+    expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).currentHp).toBe(maximumHp);
     const report = await getActivityReport(instance.id);
     expect(report.reason).toBe("An expedition encounter was lost.");
   });
@@ -2330,6 +2600,34 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
       expect(remaining?.itemInstanceId).toBe(tonicInstanceId);
       expect(remaining?.quantity).toBe(remainingQuantity);
     }
+  });
+
+  it("rejects manual use and automatic healing for consumables above character level", async () => {
+    await purchasePersistedItem(characterId, "level-locked-tonic", `level-lock-purchase-${Date.now()}`);
+    await prisma.character.update({
+      where: { id: characterId },
+      data: { level: 1, currentHp: 100 },
+    });
+    const lockedTonic = await prisma.inventoryEntry.findFirstOrThrow({
+      where: { inventory: { characterId }, item: { templateId: "level-locked-tonic" } },
+    });
+    await expect(useItem({ itemInstanceId: lockedTonic.itemInstanceId }))
+      .rejects.toMatchObject({ code: "LEVEL_REQUIRED" });
+    expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).currentHp).toBe(100);
+    expect(await prisma.inventoryEntry.findUnique({ where: { id: lockedTonic.id } }))
+      .toMatchObject({ quantity: 1 });
+
+    await purchasePersistedItem(characterId, "level-locked-tonic", `level-lock-auto-${Date.now()}`);
+    const instanceId = await prepareHealingRoute(0, 0.9);
+    const failed = await resolveHealingEncounters(instanceId);
+    expect(failed.status).toBe("FAILED");
+    expect(await prisma.inventoryEntry.count({
+      where: { inventory: { characterId }, item: { templateId: "level-locked-tonic" } },
+    })).toBe(1);
+    const remaining = await prisma.inventoryEntry.findFirstOrThrow({
+      where: { inventory: { characterId }, item: { templateId: "level-locked-tonic" } },
+    });
+    expect(remaining.quantity).toBe(2);
   });
 
   it("fails an expedition cleanly when healing consumables are insufficient while keeping victory rewards", async () => {
@@ -2988,6 +3286,79 @@ describe.sequential("PostgreSQL Quest and Expedition lifecycle", () => {
       })).toBe(3);
       expect(await prisma.characterEvent.count({ where: { characterId, type: "XP_GRANTED" } })).toBe(1);
       expect(await apiState()).toEqual({ log: [], scheduled: [] });
+    });
+
+    it("claims XP and gold when a Temporary Storage item expires while preserving valid temporary items", async () => {
+      await purchasePersistedItem(characterId, "health-potion", `expired-reward-potion-${Date.now()}`);
+      await purchasePersistedItem(characterId, "iron-sword", `valid-reward-sword-${Date.now()}`);
+      const inventory = await getPersistedInventory(characterId);
+      const expiredItem = inventory.entries.find((item) => item.templateId === "health-potion");
+      const validItem = inventory.entries.find((item) => item.templateId === "iron-sword");
+      expect(expiredItem).toBeTruthy();
+      expect(validItem).toBeTruthy();
+
+      const now = new Date();
+      await prisma.temporaryStorageItem.createMany({
+        data: [
+          {
+            characterId,
+            itemInstanceId: expiredItem!.id,
+            depositedAt: new Date(now.getTime() - 72 * 60 * 60 * 1000),
+            expiresAt: new Date(now.getTime() - 60 * 1000),
+          },
+          {
+            characterId,
+            itemInstanceId: validItem!.id,
+            depositedAt: now,
+            expiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+          },
+        ],
+      });
+      await prisma.inventoryEntry.deleteMany({
+        where: { itemInstanceId: { in: [expiredItem!.id, validItem!.id] } },
+      });
+
+      const activityId = `expired-reward-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      await prisma.activityRewardStorage.create({
+        data: {
+          characterId,
+          activityId,
+          rewards: {
+            create: [
+              { characterId, activityId, rewardType: "XP", xp: 25 },
+              { characterId, activityId, rewardType: "GOLD", gold: 40 },
+              { characterId, activityId, rewardType: "ITEM", itemInstanceId: expiredItem!.id, quantity: 1 },
+              { characterId, activityId, rewardType: "ITEM", itemInstanceId: validItem!.id, quantity: 1 },
+            ],
+          },
+        },
+      });
+      const goldBeforeClaim = (await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).goldMinor;
+
+      const result = await prisma.$transaction((tx) =>
+        claimActivityRewardStorage(tx, characterId, activityId),
+      );
+      expect(result).toMatchObject({ xp: 25, gold: 40, items: [] });
+      expect(await prisma.itemInstance.findUnique({ where: { id: expiredItem!.id } })).toBeNull();
+      expect(await prisma.temporaryStorageItem.findFirst({
+        where: { characterId, itemInstanceId: expiredItem!.id },
+      })).toBeNull();
+      expect(await prisma.temporaryStorageItem.findFirst({
+        where: { characterId, itemInstanceId: validItem!.id },
+      })).toBeTruthy();
+      expect(await prisma.activityReward.findMany({
+        where: { activityId, rewardType: "ITEM" },
+        select: { claimed: true, itemUnavailable: true, itemInstanceId: true },
+      })).toEqual(expect.arrayContaining([
+        expect.objectContaining({ claimed: true, itemUnavailable: true, itemInstanceId: null }),
+        expect.objectContaining({ claimed: false, itemUnavailable: false, itemInstanceId: validItem!.id }),
+      ]));
+
+      await expect(prisma.$transaction((tx) =>
+        claimActivityRewardStorage(tx, characterId, activityId),
+      )).rejects.toMatchObject({ code: "REWARD_CLAIMED" });
+      expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).goldMinor)
+        .toBe(goldBeforeClaim + 40);
     });
 
     it("rolls back inventory, rewards and claimed flags when inventory is full on claim", async () => {

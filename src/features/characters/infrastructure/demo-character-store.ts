@@ -29,8 +29,9 @@ export function createDemoCharacter(
     ...attributes,
     unspentAttributePoints: 0,
     goldMinor: 0,
-    ashSeals: 0,
+    ashSeals: "0",
     currentHp: 180,
+    currentLocationSlug: "vesperfall",
     derivedStats: calculateDerivedStats(attributes),
   };
   characters.set(userId, character);

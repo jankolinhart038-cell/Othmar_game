@@ -30,6 +30,9 @@ type QuestView = {
   rewards: {
     xp: number;
     gold: number;
+    ashSeals?: number;
+    ashRewardMin?: number;
+    ashRewardMax?: number;
     items: QuestRewardItemView[];
   };
   state: "AVAILABLE" | "ACTIVE" | "COMPLETED" | "CLAIMED" | "LOCKED";
@@ -113,7 +116,7 @@ export default function QuestsPage() {
       });
       const body = await response.json();
       if (response.ok) {
-        setSuccess(`Claimed ${body.reward?.xp ?? 0} XP and ${body.reward?.gold ?? 0} gold.`);
+        setSuccess(`Claimed ${body.reward?.xp ?? 0} XP, ${body.reward?.gold ?? 0} gold and ${body.reward?.ashSeals ?? 0} Ash Seals.`);
         await loadQuests();
         router.refresh();
       } else {
@@ -208,6 +211,10 @@ export default function QuestsPage() {
                   <p className="eyebrow">Rewards</p>
                   <p>
                     {quest.rewards.xp} XP · {quest.rewards.gold} gold
+                    {" · "}
+                    {quest.rewards.ashRewardMin === quest.rewards.ashRewardMax
+                      ? `${quest.rewards.ashRewardMin} Ash Seals`
+                      : `${quest.rewards.ashRewardMin ?? 1}-${quest.rewards.ashRewardMax ?? 1} Ash Seals`}
                   </p>
                   {quest.rewards.items.length > 0 && (
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem", marginTop: "0.4rem" }}>

@@ -63,7 +63,10 @@ test.describe.serial("Authorized boss combat report E2E", () => {
     try {
       const character = await prisma.character.findUniqueOrThrow({ where: { name: testHeroName } });
       characterId = character.id;
-      await prisma.character.update({ where: { id: character.id }, data: { level: 75 } });
+      await prisma.character.update({
+        where: { id: character.id },
+        data: { level: 75, currentLocationSlug: "othmars-spire" },
+      });
       await prisma.location.upsert({
         where: { id: "othmars-spire" },
         update: {},

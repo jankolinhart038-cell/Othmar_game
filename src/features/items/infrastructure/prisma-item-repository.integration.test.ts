@@ -7,6 +7,7 @@ import {
   getPersistedInventory,
   purchasePersistedItem,
   sellPersistedItem,
+  sellPersistedItems,
   unequipPersistedItem,
 } from "./prisma-item-repository";
 import { assertSafeIntegrationDatabaseEnvironment } from "./test-database-safety";
@@ -216,8 +217,14 @@ describe.sequential("PostgreSQL item persistence", () => {
       create: { characterId: secondCharacterId, capacity: 20 },
       update: { capacity: 20 },
     });
-    await prisma.character.update({ where: { id: characterId }, data: { goldMinor: 10000, level: 20 } });
-    await prisma.character.update({ where: { id: secondCharacterId }, data: { goldMinor: 10000, level: 20 } });
+    await prisma.character.update({
+      where: { id: characterId },
+      data: { goldMinor: 10000, level: 20, currentLocationSlug: "vesperfall" },
+    });
+    await prisma.character.update({
+      where: { id: secondCharacterId },
+      data: { goldMinor: 10000, level: 20, currentLocationSlug: "vesperfall" },
+    });
   });
 
   it("persists generated instances through purchase, equip, restart and unequip", async () => {
@@ -555,5 +562,105 @@ describe.sequential("PostgreSQL item persistence", () => {
     }
     await expect(unequipPersistedItem(characterId, "OFF_HAND"))
       .rejects.toMatchObject({ code: "INVENTORY_FULL" });
+  });
+
+  it("allows exactly one concurrent bulk sale replay and rejects conflicting bulk parameters", async () => {
+    await purchasePersistedItem(characterId, "health-potion", `bulk-replay-potion-${characterId}`);
+    await purchasePersistedItem(characterId, "iron-sword", `bulk-replay-sword-${characterId}`);
+    const inventory = await getPersistedInventory(characterId);
+    const potion = inventory.entries.find((item) => item.templateId === "health-potion");
+    const sword = inventory.entries.find((item) => item.templateId === "iron-sword");
+    expect(potion).toBeTruthy();
+    expect(sword).toBeTruthy();
+    const key = `bulk-replay-${characterId}`;
+    const before = (await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).goldMinor;
+    const attempts = await Promise.allSettled([
+      sellPersistedItems(characterId, [potion!.id, sword!.id], key),
+      sellPersistedItems(characterId, [potion!.id, sword!.id], key),
+    ]);
+    expect(attempts.filter((attempt) => attempt.status === "fulfilled").length).toBeGreaterThanOrEqual(1);
+    expect(await prisma.shopTransaction.count({ where: { operationKey: key } })).toBe(1);
+    const after = (await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).goldMinor;
+    expect(after - before).toBe(68);
+
+    await purchasePersistedItem(characterId, "health-potion", `bulk-conflict-potion-${characterId}`);
+    const refreshed = await getPersistedInventory(characterId);
+    const secondPotion = refreshed.entries.find((item) => item.templateId === "health-potion");
+    await expect(sellPersistedItems(characterId, [secondPotion!.id], key))
+      .rejects.toMatchObject({ code: "OPERATION_CONFLICT" });
+  });
+
+  it("allows single and bulk sales only at active locations with configured merchants", async () => {
+    await purchasePersistedItem(characterId, "health-potion", `sale-location-potion-${characterId}`);
+    await purchasePersistedItem(characterId, "iron-sword", `sale-location-sword-${characterId}`);
+    const inventoryBefore = await getPersistedInventory(characterId);
+    const potion = inventoryBefore.entries.find((item) => item.templateId === "health-potion");
+    const sword = inventoryBefore.entries.find((item) => item.templateId === "iron-sword");
+    expect(potion).toBeTruthy();
+    expect(sword).toBeTruthy();
+
+    const citySlug = "vesperfall";
+    await prisma.merchant.create({
+      data: {
+        id: `test-sale-merchant-${characterId}`,
+        slug: `test-sale-merchant-${characterId}`,
+        name: "Test Merchant",
+        description: "Test-only merchant.",
+        category: "BLACKSMITH",
+        locationId: citySlug,
+        itemPool: ["iron-sword", "iron-helm"],
+        rarityWeights: {},
+        rarityCaps: {},
+        isActive: true,
+      },
+    }).catch(() => prisma.merchant.update({
+      where: { slug: `test-sale-merchant-${characterId}` },
+      data: {
+        locationId: citySlug,
+        itemPool: ["iron-sword", "iron-helm"],
+        isActive: true,
+      },
+    }));
+    await prisma.character.update({
+      where: { id: characterId },
+      data: { currentLocationSlug: citySlug },
+    });
+
+    const goldAtMerchant = (await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).goldMinor;
+    await sellPersistedItem(characterId, potion!.id, `sale-valid-single-${characterId}`);
+    await expect(sellPersistedItems(characterId, [sword!.id], `sale-valid-bulk-${characterId}`))
+      .resolves.toBeDefined();
+    const goldAfterMerchant = (await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).goldMinor;
+    expect(goldAfterMerchant).toBeGreaterThan(goldAtMerchant);
+
+    await purchasePersistedItem(characterId, "health-potion", `sale-wilderness-potion-${characterId}`);
+    await purchasePersistedItem(characterId, "iron-sword", `sale-wilderness-sword-${characterId}`);
+    const inventoryForBlockedSales = await getPersistedInventory(characterId);
+    const blockedPotion = inventoryForBlockedSales.entries.find((item) => item.templateId === "health-potion");
+    const blockedSword = inventoryForBlockedSales.entries.find((item) => item.templateId === "iron-sword");
+
+    const hostileSlug = "cinderwall";
+    await prisma.character.update({
+      where: { id: characterId },
+      data: { currentLocationSlug: hostileSlug },
+    });
+    const hostileGold = (await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).goldMinor;
+    await expect(sellPersistedItem(characterId, blockedPotion!.id, `sale-hostile-single-${characterId}`))
+      .rejects.toMatchObject({ code: "MERCHANT_NOT_AVAILABLE" });
+    await expect(sellPersistedItems(characterId, [blockedSword!.id], `sale-hostile-bulk-${characterId}`))
+      .rejects.toMatchObject({ code: "MERCHANT_NOT_AVAILABLE" });
+    expect((await prisma.character.findUniqueOrThrow({ where: { id: characterId } })).goldMinor).toBe(hostileGold);
+
+    const safeSlug = "mirewatch";
+    await prisma.merchant.updateMany({
+      where: { location: { slug: safeSlug } },
+      data: { isActive: false },
+    });
+    await prisma.character.update({
+      where: { id: characterId },
+      data: { currentLocationSlug: safeSlug },
+    });
+    await expect(sellPersistedItem(characterId, blockedPotion!.id, `sale-safe-single-${characterId}`))
+      .rejects.toMatchObject({ code: "MERCHANT_NOT_AVAILABLE" });
   });
 });

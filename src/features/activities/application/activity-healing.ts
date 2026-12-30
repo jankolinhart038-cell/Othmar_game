@@ -19,6 +19,7 @@ export async function applyAutomaticHealing(
   currentHp: number,
   maximumHp: number,
   threshold: number,
+  characterLevel: number,
 ): Promise<HealingOutcome> {
   const thresholdHp = Math.floor(maximumHp * threshold);
   if (
@@ -54,6 +55,7 @@ export async function applyAutomaticHealing(
       && template.behavior === "CONSUMABLE"
       && Number.isInteger(template.healingEffect)
       && (template.healingEffect ?? 0) > 0
+      && template.requiredLevel <= characterLevel
       && Number.isInteger(entry.quantity)
       && entry.quantity > 0;
   });

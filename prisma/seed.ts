@@ -376,6 +376,9 @@ const quests = [
     requiredLevel: 10,
     objectives: [{ type: "ENEMY_DEFEATED", targetId: "lord-of-haze", targetCount: 1, label: "Defeat the Lord of the Haze" }],
     rewards: { xp: 150, gold: 75, items: [] },
+    isFinalLocationQuest: true,
+    ashRewardMin: 5,
+    ashRewardMax: 10,
     isActive: true,
   },
   {
@@ -391,6 +394,9 @@ const quests = [
     requiredLevel: 10,
     objectives: [{ type: "ENEMY_DEFEATED", targetId: "corrupted-wolf", targetCount: 1, label: "Follow Rhal's trail" }],
     rewards: { xp: 80, gold: 40, items: [] },
+    isFinalLocationQuest: false,
+    ashRewardMin: 1,
+    ashRewardMax: 1,
     isActive: true,
   },
   {
@@ -441,6 +447,9 @@ const quests = [
       label: "Defeat an ash-corrupted wolf",
     }],
     rewards: { xp: 0, gold: 0, items: [] },
+    isFinalLocationQuest: true,
+    ashRewardMin: 5,
+    ashRewardMax: 10,
     isActive: true,
   },
 ];

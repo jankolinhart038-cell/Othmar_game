@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { calculateDerivedStats } from "@/features/characters/domain/derived-stats";
+import { buildCombatSnapshot } from "./combat-snapshot";
 import { Prisma } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "@/infrastructure/database/client";
@@ -91,6 +93,13 @@ describe.sequential("PostgreSQL boss encounter authorization and combat reports"
   afterAll(async () => {
     authState.userId = "";
     await prisma.enemyTemplate.deleteMany({ where: { id: { in: createdBossIds } } });
+    await prisma.characterEquipment.deleteMany({
+      where: { item: { template: { slug: { startsWith: "boss-endurance-helm-" } } } },
+    });
+    await prisma.itemInstance.deleteMany({
+      where: { template: { slug: { startsWith: "boss-endurance-helm-" } } },
+    });
+    await prisma.itemTemplate.deleteMany({ where: { slug: { startsWith: "boss-endurance-helm-" } } });
     await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
     await prisma.$disconnect();
   });
@@ -111,6 +120,7 @@ describe.sequential("PostgreSQL boss encounter authorization and combat reports"
         level,
         xp: 0,
         goldMinor: 0,
+        currentLocationSlug: "othmars-spire",
         strength: 10,
         agility: 10,
         intelligence: 10,
@@ -245,11 +255,88 @@ describe.sequential("PostgreSQL boss encounter authorization and combat reports"
     });
   });
 
+  it("rejects an unlocked boss outside its configured location and allows it at the location", async () => {
+    const { user, character } = await createHero("location");
+    const bossId = await createBoss("location");
+    await completeStoryGate(character.id);
+    authState.userId = user.id;
+
+    await prisma.location.upsert({
+      where: { slug: "vesperfall" },
+      update: { isActive: true },
+      create: {
+        id: "vesperfall",
+        slug: "vesperfall",
+        name: "Vesperfall",
+        description: "Test-only alternate location.",
+        locationType: "CITY",
+        unlockRules: { all: [{ type: "MIN_LEVEL", value: 1 }] },
+        isActive: true,
+      },
+    });
+    await prisma.character.update({
+      where: { id: character.id },
+      data: { currentLocationSlug: "vesperfall" },
+    });
+
+    await expect(startBossEncounter({ bossId, idempotencyKey: randomUUID() }))
+      .rejects.toMatchObject({ code: "BOSS_LOCKED", status: 409 });
+    expect(await prisma.combatRecord.count({ where: { characterId: character.id, encounterType: "BOSS" } })).toBe(0);
+
+    await prisma.character.update({
+      where: { id: character.id },
+      data: { currentLocationSlug: "othmars-spire" },
+    });
+    const started = await startBossEncounter({ bossId, idempotencyKey: randomUUID() });
+    expect(started).toMatchObject({ replayed: false });
+  });
+
   it("persists a deterministic report and grants one-time rewards despite concurrent replay", async () => {
     const { user, character } = await createHero("victory");
     const bossId = await createBoss("victory");
     await completeStoryGate(character.id);
     authState.userId = user.id;
+    await prisma.itemTemplate.upsert({
+      where: { slug: `boss-endurance-helm-${suffix}` },
+      update: {},
+      create: {
+        id: `boss-endurance-helm-${suffix}`,
+        slug: `boss-endurance-helm-${suffix}`,
+        name: "Boss Endurance Helm",
+        description: "Test-only endurance equipment.",
+        category: "ARMOR",
+        type: "Helmet",
+        behavior: "EQUIPMENT",
+        equipmentSlot: "HELMET",
+        handType: null,
+        stackable: false,
+        maxStackSize: 1,
+        requiredLevel: 1,
+        baseStats: { endurance: 5 },
+        allowedAffixes: [],
+        baseBuyPrice: 1,
+        baseSellPrice: 1,
+        active: true,
+      },
+    });
+    const helm = await prisma.itemInstance.create({
+      data: {
+        id: `boss-endurance-helm-instance-${suffix}`,
+        templateId: `boss-endurance-helm-${suffix}`,
+        rarity: "COMMON",
+        itemLevel: 75,
+        generatedBaseStats: { endurance: 5 },
+        generatedAffixes: [],
+        generationSeed: "boss-endurance-test",
+        generationMetadata: {},
+        ownerCharacterId: character.id,
+      },
+    });
+    await prisma.characterEquipment.create({
+      data: { characterId: character.id, slot: "HELMET", itemInstanceId: helm.id },
+    });
+    const persistentCharacter = await prisma.character.findUniqueOrThrow({ where: { id: character.id } });
+    const combatSnapshot = await buildCombatSnapshot(persistentCharacter);
     const idempotencyKey = randomUUID();
 
     const attempts = await Promise.allSettled([
@@ -269,6 +356,8 @@ describe.sequential("PostgreSQL boss encounter authorization and combat reports"
     });
     expect(await prisma.combatRecord.count({ where: { characterId: character.id, idempotencyKey } })).toBe(1);
     expect(record.status).toBe("VICTORY");
+    expect((await prisma.character.findUniqueOrThrow({ where: { id: character.id } })).currentHp)
+      .toBe(combatSnapshot.maximumHp);
     const report = await getCombatReport(record.id);
     expect(report).toMatchObject({
       encounterType: "BOSS",
@@ -324,6 +413,8 @@ describe.sequential("PostgreSQL boss encounter authorization and combat reports"
     const report = await getCombatReport(encounter.combatId);
     expect(report.status).toBe("DEFEAT");
     expect(report.rewards).toEqual({ xp: 0, gold: 0, items: [] });
+    expect((await prisma.character.findUniqueOrThrow({ where: { id: character.id } })).currentHp)
+      .toBe(calculateDerivedStats(character).maximumHp);
     expect(await prisma.activityRewardStorage.count({
       where: { characterId: character.id, activityId: `boss:${encounter.combatId}` },
     })).toBe(0);
